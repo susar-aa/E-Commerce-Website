@@ -19,50 +19,56 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once __DIR__ . '/config/database.php';
 
 // Protected Error Logging Utility
-function logEcError($message, $context = []) {
-    $logDir = __DIR__ . '/storage/logs';
-    if (!is_dir($logDir)) {
-        @mkdir($logDir, 0755, true);
-    }
-    $logFile = $logDir . '/ec_errors.log';
-    $timestamp = date('Y-m-d H:i:s');
-    $contextStr = !empty($context) ? ' | Context: ' . json_encode($context) : '';
-    $logEntry = "[{$timestamp}] {$message}{$contextStr}\n";
-    @file_put_contents($logFile, $logEntry, FILE_APPEND);
+if (!function_exists('logEcError')) {
+    function logEcError($message, $context = []) {
+        $logDir = __DIR__ . '/storage/logs';
+        if (!is_dir($logDir)) {
+            @mkdir($logDir, 0755, true);
+        }
+        $logFile = $logDir . '/ec_errors.log';
+        $timestamp = date('Y-m-d H:i:s');
+        $contextStr = !empty($context) ? ' | Context: ' . json_encode($context) : '';
+        $logEntry = "[{$timestamp}] {$message}{$contextStr}\n";
+        @file_put_contents($logFile, $logEntry, FILE_APPEND);
 
-    // Safely attempt ERP log write only if open_basedir restriction is not active
-    $openBasedir = ini_get('open_basedir');
-    if (empty($openBasedir)) {
-        $erpLog = dirname(__DIR__) . '/ERP/app_errors.log';
-        if (@file_exists(dirname($erpLog))) {
-            @file_put_contents($erpLog, "[E-COMMERCE {$timestamp}] {$message}{$contextStr}\n", FILE_APPEND);
+        // Safely attempt ERP log write only if open_basedir restriction is not active
+        $openBasedir = ini_get('open_basedir');
+        if (empty($openBasedir)) {
+            $erpLog = dirname(__DIR__) . '/ERP/app_errors.log';
+            if (@file_exists(dirname($erpLog))) {
+                @file_put_contents($erpLog, "[E-COMMERCE {$timestamp}] {$message}{$contextStr}\n", FILE_APPEND);
+            }
         }
     }
 }
 
 // CSRF Protection Helpers
-function csrf_token() {
-    if (empty($_SESSION['csrf_token'])) {
-        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+if (!function_exists('csrf_token')) {
+    function csrf_token() {
+        if (empty($_SESSION['csrf_token'])) {
+            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+        }
+        return $_SESSION['csrf_token'];
     }
-    return $_SESSION['csrf_token'];
 }
 
-function verify_csrf() {
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        $token = $_POST['_csrf'] ?? $_POST['csrf_token'] ?? '';
-        if (empty($token) && isset($_SERVER['HTTP_X_CSRF_TOKEN'])) {
-            $token = $_SERVER['HTTP_X_CSRF_TOKEN'];
+if (!function_exists('verify_csrf')) {
+    function verify_csrf() {
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            $token = $_POST['_csrf'] ?? $_POST['csrf_token'] ?? '';
+            if (empty($token) && isset($_SERVER['HTTP_X_CSRF_TOKEN'])) {
+                $token = $_SERVER['HTTP_X_CSRF_TOKEN'];
+            }
+            if (empty($token) || empty($_SESSION['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $token)) {
+                logEcError("CSRF Token Validation Failed", [
+                    'uri' => $_SERVER['REQUEST_URI'] ?? '',
+                    'ip' => $_SERVER['REMOTE_ADDR'] ?? ''
+                ]);
+                return false;
+            }
         }
-        if (empty($token) || empty($_SESSION['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $token)) {
-            logEcError("CSRF Token Validation Failed", [
-                'uri' => $_SERVER['REQUEST_URI'] ?? '',
-                'ip' => $_SERVER['REMOTE_ADDR'] ?? ''
-            ]);
-            return false;
-        }
+        return true;
     }
-    return true;
 }
 
 // Connect to Database
@@ -84,15 +90,32 @@ try {
 }
 
 // Helper to get ERP Base URL dynamically based on hosting environment or .env
-function getErpBaseUrl() {
-    if (defined('ERP_BASE_URL') && !empty(ERP_BASE_URL)) {
-        return rtrim(ERP_BASE_URL, '/') . '/';
+if (!function_exists('getErpBaseUrl')) {
+    function getErpBaseUrl() {
+        if (defined('ERP_BASE_URL') && !empty(ERP_BASE_URL)) {
+            return rtrim(ERP_BASE_URL, '/') . '/';
+        }
+        $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+        if (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false) {
+            return 'http://localhost/Curtiss-ERP/';
+        }
+        return 'https://falcon.trycurtiss.com/';
     }
-    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-    if (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false) {
-        return 'http://localhost/Curtiss-ERP/';
+}
+
+// Clean Session Termination / Logout Handler
+if (isset($_GET['logout'])) {
+    $_SESSION = [];
+    if (ini_get("session.use_cookies")) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', time() - 42000,
+            $params["path"], $params["domain"],
+            $params["secure"], $params["httponly"]
+        );
     }
-    return 'https://falcon.trycurtiss.com/';
+    session_destroy();
+    header('Location: index.php');
+    exit;
 }
 
 // Simple Router
@@ -109,12 +132,16 @@ $userRole = $_SESSION['ec_role'] ?? 'guest'; // 'retail', 'wholesaler'
 $userName = $_SESSION['ec_name'] ?? '';
 
 // Flash Notification Helpers
-function setFlashError($msg) {
-    $_SESSION['ec_flash_error'] = $msg;
+if (!function_exists('setFlashError')) {
+    function setFlashError($msg) {
+        $_SESSION['ec_flash_error'] = $msg;
+    }
 }
 
-function setFlashSuccess($msg) {
-    $_SESSION['ec_flash_message'] = $msg;
+if (!function_exists('setFlashSuccess')) {
+    function setFlashSuccess($msg) {
+        $_SESSION['ec_flash_message'] = $msg;
+    }
 }
 
 $message = '';
@@ -130,183 +157,199 @@ if (!empty($_SESSION['ec_flash_message'])) {
 }
 
 // --- HELPER FUNCTIONS: Pricing & Wholesale Rules Engine ---
-function getItemRetailPrice($item) {
-    if (is_array($item)) {
-        return (float)($item['price'] ?? $item['selling_price'] ?? 0);
-    }
-    return (float)($item->price ?? $item->selling_price ?? 0);
-}
-
-function getItemWholesalePrice($item) {
-    if (is_array($item)) {
-        return (float)($item['wholesale_price'] ?? 0);
-    }
-    return (float)($item->wholesale_price ?? 0);
-}
-
-function getItemMoq($item, $role = 'guest') {
-    if ($role !== 'wholesaler') {
-        return 1;
-    }
-    $moq = is_array($item) ? ($item['wholesale_moq'] ?? 1) : ($item->wholesale_moq ?? 1);
-    return max(1, (int)$moq);
-}
-
-function getItemPackQuantity($item, $role = 'guest') {
-    if ($role !== 'wholesaler') {
-        return 1;
-    }
-    $pack = is_array($item) ? ($item['pack_quantity'] ?? 1) : ($item->pack_quantity ?? 1);
-    return max(1, (int)$pack);
-}
-
-function getWholesaleQuantityConstraints($item) {
-    $moq = getItemMoq($item, 'wholesaler');
-    $pack = getItemPackQuantity($item, 'wholesaler');
-    
-    // Minimum starting quantity must satisfy both MOQ and pack size
-    if ($pack > 1) {
-        $minValidQty = (int)(ceil($moq / $pack) * $pack);
-        $step = $pack;
-    } else {
-        $minValidQty = $moq;
-        $step = 1;
-    }
-    
-    return [
-        'moq' => $moq,
-        'pack_quantity' => $pack,
-        'min_qty' => max(1, $minValidQty),
-        'step' => max(1, $step)
-    ];
-}
-
-function getItemPricingTiers($db, $itemId) {
-    static $tiersCache = [];
-    static $tableMissing = false;
-    
-    if ($tableMissing || empty($itemId) || !$db) {
-        return [];
-    }
-    if (isset($tiersCache[$itemId])) {
-        return $tiersCache[$itemId];
-    }
-    
-    try {
-        $stmt = $db->prepare("SELECT * FROM item_pricing_tiers WHERE item_id = :item_id ORDER BY min_qty ASC");
-        $stmt->execute([':item_id' => $itemId]);
-        $tiers = $stmt->fetchAll();
-        $tiersCache[$itemId] = $tiers ?: [];
-        return $tiersCache[$itemId];
-    } catch (PDOException $e) {
-        // Table does not exist or column error - gracefully fallback without error
-        $tableMissing = true;
-        $tiersCache[$itemId] = [];
-        return [];
-    }
-}
-
-function resolveItemPricingAndRules($db, $item, $qty = 1, $role = 'guest', $variationPrice = null, $variationWholesalePrice = null, $tiers = null) {
-    $qty = max(1, (int)$qty);
-    $retailPrice = ($variationPrice !== null && $variationPrice > 0) ? (float)$variationPrice : getItemRetailPrice($item);
-    $baseWholesale = ($variationWholesalePrice !== null && $variationWholesalePrice > 0) ? (float)$variationWholesalePrice : getItemWholesalePrice($item);
-    if ($baseWholesale <= 0) {
-        $baseWholesale = $retailPrice;
-    }
-    
-    $itemId = is_array($item) ? ($item['id'] ?? 0) : ($item->id ?? 0);
-    $itemName = is_array($item) ? ($item['name'] ?? 'Item') : ($item->name ?? 'Item');
-    
-    if ($role === 'wholesaler') {
-        $constraints = getWholesaleQuantityConstraints($item);
-        $moq = $constraints['moq'];
-        $pack = $constraints['pack_quantity'];
-        $minQty = $constraints['min_qty'];
-        $step = $constraints['step'];
-        
-        $isValidQty = true;
-        $qtyError = '';
-        
-        if ($qty < $minQty) {
-            $isValidQty = false;
-            $qtyError = "Minimum order quantity for '{$itemName}' is {$minQty} units" . ($pack > 1 ? " (in pack multiples of {$pack})" : "") . ".";
-        } elseif ($pack > 1 && ($qty % $pack) !== 0) {
-            $isValidQty = false;
-            $nextMultiple = (int)(ceil($qty / $pack) * $pack);
-            $qtyError = "'{$itemName}' must be ordered in box/pack multiples of {$pack} units (e.g. {$minQty}, " . ($minQty + $pack) . ", or {$nextMultiple}).";
+if (!function_exists('getItemRetailPrice')) {
+    function getItemRetailPrice($item) {
+        if (is_array($item)) {
+            return (float)($item['price'] ?? $item['selling_price'] ?? 0);
         }
-        
-        // Resolve volume tier pricing
-        if ($tiers === null && $db) {
-            $tiers = getItemPricingTiers($db, $itemId);
+        return (float)($item->price ?? $item->selling_price ?? 0);
+    }
+}
+
+if (!function_exists('getItemWholesalePrice')) {
+    function getItemWholesalePrice($item) {
+        if (is_array($item)) {
+            return (float)($item['wholesale_price'] ?? 0);
         }
+        return (float)($item->wholesale_price ?? 0);
+    }
+}
+
+if (!function_exists('getItemMoq')) {
+    function getItemMoq($item, $role = 'guest') {
+        if ($role !== 'wholesaler') {
+            return 1;
+        }
+        $moq = is_array($item) ? ($item['wholesale_moq'] ?? 1) : ($item->wholesale_moq ?? 1);
+        return max(1, (int)$moq);
+    }
+}
+
+if (!function_exists('getItemPackQuantity')) {
+    function getItemPackQuantity($item, $role = 'guest') {
+        if ($role !== 'wholesaler') {
+            return 1;
+        }
+        $pack = is_array($item) ? ($item['pack_quantity'] ?? 1) : ($item->pack_quantity ?? 1);
+        return max(1, (int)$pack);
+    }
+}
+
+if (!function_exists('getWholesaleQuantityConstraints')) {
+    function getWholesaleQuantityConstraints($item) {
+        $moq = getItemMoq($item, 'wholesaler');
+        $pack = getItemPackQuantity($item, 'wholesaler');
         
-        $tierApplied = null;
-        $effectiveUnitPrice = $baseWholesale;
-        
-        if (!empty($tiers)) {
-            // Find highest matching min_qty where qty >= min_qty and (max_qty is null or qty <= max_qty)
-            $bestMatch = null;
-            foreach ($tiers as $tier) {
-                $tMin = (int)(is_array($tier) ? $tier['min_qty'] : $tier->min_qty);
-                $tMax = is_array($tier) ? ($tier['max_qty'] ?? null) : ($tier->max_qty ?? null);
-                $tPrice = (float)(is_array($tier) ? $tier['tier_price'] : $tier->tier_price);
-                
-                if ($qty >= $tMin && ($tMax === null || $tMax === '' || $tMax <= 0 || $qty <= (int)$tMax)) {
-                    if ($bestMatch === null || $tMin > $bestMatch['min_qty']) {
-                        $bestMatch = [
-                            'min_qty' => $tMin,
-                            'max_qty' => $tMax,
-                            'tier_price' => $tPrice,
-                            'tier_obj' => $tier
-                        ];
-                    }
-                }
-            }
-            if ($bestMatch !== null) {
-                $effectiveUnitPrice = $bestMatch['tier_price'];
-                $tierApplied = $bestMatch['tier_obj'];
-            }
+        // Minimum starting quantity must satisfy both MOQ and pack size
+        if ($pack > 1) {
+            $minValidQty = (int)(ceil($moq / $pack) * $pack);
+            $step = $pack;
+        } else {
+            $minValidQty = $moq;
+            $step = 1;
         }
         
         return [
-            'role' => $role,
-            'qty' => $qty,
-            'retail_price' => $retailPrice,
-            'base_wholesale_price' => $baseWholesale,
-            'unit_price' => $effectiveUnitPrice,
-            'tier_applied' => $tierApplied,
             'moq' => $moq,
             'pack_quantity' => $pack,
-            'min_qty' => $minQty,
-            'step' => $step,
-            'is_valid_qty' => $isValidQty,
-            'qty_error' => $qtyError,
-            'line_total' => $effectiveUnitPrice * $qty
-        ];
-    } else {
-        // Retail / Guest Buyer
-        return [
-            'role' => $role,
-            'qty' => $qty,
-            'retail_price' => $retailPrice,
-            'base_wholesale_price' => $baseWholesale,
-            'unit_price' => $retailPrice,
-            'tier_applied' => null,
-            'moq' => 1,
-            'pack_quantity' => 1,
-            'min_qty' => 1,
-            'step' => 1,
-            'is_valid_qty' => ($qty >= 1),
-            'qty_error' => ($qty < 1) ? "Quantity must be at least 1." : '',
-            'line_total' => $retailPrice * $qty
+            'min_qty' => max(1, $minValidQty),
+            'step' => max(1, $step)
         ];
     }
 }
 
-function getItemPrice($item, $role = 'guest') {
-    $rules = resolveItemPricingAndRules(null, $item, 1, $role);
-    return $rules['unit_price'];
+if (!function_exists('getItemPricingTiers')) {
+    function getItemPricingTiers($db, $itemId) {
+        static $tiersCache = [];
+        static $tableMissing = false;
+        
+        if ($tableMissing || empty($itemId) || !$db) {
+            return [];
+        }
+        if (isset($tiersCache[$itemId])) {
+            return $tiersCache[$itemId];
+        }
+        
+        try {
+            $stmt = $db->prepare("SELECT * FROM item_pricing_tiers WHERE item_id = :item_id ORDER BY min_qty ASC");
+            $stmt->execute([':item_id' => $itemId]);
+            $tiers = $stmt->fetchAll();
+            $tiersCache[$itemId] = $tiers ?: [];
+            return $tiersCache[$itemId];
+        } catch (PDOException $e) {
+            // Table does not exist or column error - gracefully fallback without error
+            $tableMissing = true;
+            $tiersCache[$itemId] = [];
+            return [];
+        }
+    }
+}
+
+if (!function_exists('resolveItemPricingAndRules')) {
+    function resolveItemPricingAndRules($db, $item, $qty = 1, $role = 'guest', $variationPrice = null, $variationWholesalePrice = null, $tiers = null) {
+        $qty = max(1, (int)$qty);
+        $retailPrice = ($variationPrice !== null && $variationPrice > 0) ? (float)$variationPrice : getItemRetailPrice($item);
+        $baseWholesale = ($variationWholesalePrice !== null && $variationWholesalePrice > 0) ? (float)$variationWholesalePrice : getItemWholesalePrice($item);
+        if ($baseWholesale <= 0) {
+            $baseWholesale = $retailPrice;
+        }
+        
+        $itemId = is_array($item) ? ($item['id'] ?? 0) : ($item->id ?? 0);
+        $itemName = is_array($item) ? ($item['name'] ?? 'Item') : ($item->name ?? 'Item');
+        
+        if ($role === 'wholesaler') {
+            $constraints = getWholesaleQuantityConstraints($item);
+            $moq = $constraints['moq'];
+            $pack = $constraints['pack_quantity'];
+            $minQty = $constraints['min_qty'];
+            $step = $constraints['step'];
+            
+            $isValidQty = true;
+            $qtyError = '';
+            
+            if ($qty < $minQty) {
+                $isValidQty = false;
+                $qtyError = "Minimum order quantity for '{$itemName}' is {$minQty} units" . ($pack > 1 ? " (in pack multiples of {$pack})" : "") . ".";
+            } elseif ($pack > 1 && ($qty % $pack) !== 0) {
+                $isValidQty = false;
+                $nextMultiple = (int)(ceil($qty / $pack) * $pack);
+                $qtyError = "'{$itemName}' must be ordered in box/pack multiples of {$pack} units (e.g. {$minQty}, " . ($minQty + $pack) . ", or {$nextMultiple}).";
+            }
+            
+            // Resolve volume tier pricing
+            if ($tiers === null && $db) {
+                $tiers = getItemPricingTiers($db, $itemId);
+            }
+            
+            $tierApplied = null;
+            $effectiveUnitPrice = $baseWholesale;
+            
+            if (!empty($tiers)) {
+                // Find highest matching min_qty where qty >= min_qty and (max_qty is null or qty <= max_qty)
+                $bestMatch = null;
+                foreach ($tiers as $tier) {
+                    $tMin = (int)(is_array($tier) ? $tier['min_qty'] : $tier->min_qty);
+                    $tMax = is_array($tier) ? ($tier['max_qty'] ?? null) : ($tier->max_qty ?? null);
+                    $tPrice = (float)(is_array($tier) ? $tier['tier_price'] : $tier->tier_price);
+                    
+                    if ($qty >= $tMin && ($tMax === null || $tMax === '' || $tMax <= 0 || $qty <= (int)$tMax)) {
+                        if ($bestMatch === null || $tMin > $bestMatch['min_qty']) {
+                            $bestMatch = [
+                                'min_qty' => $tMin,
+                                'max_qty' => $tMax,
+                                'tier_price' => $tPrice,
+                                'tier_obj' => $tier
+                            ];
+                        }
+                    }
+                }
+                if ($bestMatch !== null) {
+                    $effectiveUnitPrice = $bestMatch['tier_price'];
+                    $tierApplied = $bestMatch['tier_obj'];
+                }
+            }
+            
+            return [
+                'role' => $role,
+                'qty' => $qty,
+                'retail_price' => $retailPrice,
+                'base_wholesale_price' => $baseWholesale,
+                'unit_price' => $effectiveUnitPrice,
+                'tier_applied' => $tierApplied,
+                'moq' => $moq,
+                'pack_quantity' => $pack,
+                'min_qty' => $minQty,
+                'step' => $step,
+                'is_valid_qty' => $isValidQty,
+                'qty_error' => $qtyError,
+                'line_total' => $effectiveUnitPrice * $qty
+            ];
+        } else {
+            // Retail / Guest Buyer
+            return [
+                'role' => $role,
+                'qty' => $qty,
+                'retail_price' => $retailPrice,
+                'base_wholesale_price' => $baseWholesale,
+                'unit_price' => $retailPrice,
+                'tier_applied' => null,
+                'moq' => 1,
+                'pack_quantity' => 1,
+                'min_qty' => 1,
+                'step' => 1,
+                'is_valid_qty' => ($qty >= 1),
+                'qty_error' => ($qty < 1) ? "Quantity must be at least 1." : '',
+                'line_total' => $retailPrice * $qty
+            ];
+        }
+    }
+}
+
+if (!function_exists('getItemPrice')) {
+    function getItemPrice($item, $role = 'guest') {
+        $rules = resolveItemPricingAndRules(null, $item, 1, $role);
+        return $rules['unit_price'];
+    }
 }
 
 
@@ -622,8 +665,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $ins->execute();
                             $customerId = $db->lastInsertId();
                         }
-                        $customerName = $_POST['billing_name'] ?? 'E-Commerce Customer';
-                        $customerPhone = $_POST['billing_phone'] ?? '';
+                        $customerName = trim($_POST['billing_name'] ?? '');
+                        $customerPhone = trim($_POST['billing_phone'] ?? '');
+
+                        // Fetch details from retail customer account if logged in
+                        if ($userRole === 'retail' && !empty($_SESSION['ec_user_id'])) {
+                            $rStmt = $db->prepare("SELECT * FROM ecommerce_retail_customers WHERE id = :id LIMIT 1");
+                            $rStmt->execute([':id' => (int)$_SESSION['ec_user_id']]);
+                            $rUser = $rStmt->fetch();
+                            if ($rUser) {
+                                if (empty($customerName)) $customerName = $rUser->name;
+                                if (empty($customerPhone)) $customerPhone = $rUser->phone ?? '';
+                            }
+                        }
+                        if (empty($customerName)) $customerName = 'E-Commerce Customer';
+                    }
+
+                    $orderNotes = 'Order placed online via E-Commerce portal. Shipping to: ' . ($_POST['shipping_address'] ?? 'Not specified');
+                    if ($userRole === 'retail' && !empty($_SESSION['ec_user_id'])) {
+                        $orderNotes .= ' [Retail UID: ' . (int)$_SESSION['ec_user_id'] . ']';
                     }
 
                     // Initial insert of sales_orders header
@@ -637,7 +697,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ':btype' => ($userRole === 'wholesaler' ? 'wholesale' : 'retail'),
                         ':odate' => $orderDate,
                         ':ddate' => $dueDate,
-                        ':notes' => 'Order placed online via E-Commerce portal. Shipping to: ' . ($_POST['shipping_address'] ?? 'Not specified')
+                        ':notes' => $orderNotes
                     ]);
 
                     $orderId = $db->lastInsertId();
@@ -697,6 +757,414 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
         }
+
+        // 7. WHOLESALE QUICK-ORDER MATRIX SUBMISSION
+        if ($action === 'quick_order_matrix') {
+            if ($userRole !== 'wholesaler') {
+                setFlashError('Quick-Order Matrix is reserved exclusively for verified wholesale partners.');
+                header('Location: index.php?p=login');
+                exit;
+            }
+
+            $rawRows = $_POST['items'] ?? [];
+            if (!is_array($rawRows) || empty($rawRows)) {
+                setFlashError('Please enter at least one product SKU and quantity.');
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            $addedCount = 0;
+            $addedQtyTotal = 0;
+            $rowErrors = [];
+            $lineNum = 0;
+
+            foreach ($rawRows as $row) {
+                $lineNum++;
+                $sku = trim($row['sku'] ?? '');
+                $rawQty = trim($row['qty'] ?? '');
+
+                if ($sku === '' && ($rawQty === '' || $rawQty === '0')) {
+                    continue; // Skip blank entry row
+                }
+
+                if ($sku === '') {
+                    $rowErrors[] = "Row #{$lineNum}: SKU cannot be blank.";
+                    continue;
+                }
+
+                $qty = intval($rawQty);
+                if ($qty <= 0) {
+                    $rowErrors[] = "Row #{$lineNum} ('{$sku}'): Quantity must be at least 1.";
+                    continue;
+                }
+
+                // Query item by SKU / item_code or barcode
+                $item = null;
+                $stmt = $db->prepare("SELECT * FROM items WHERE item_code = :sku OR (barcode IS NOT NULL AND barcode = :sku) LIMIT 1");
+                $stmt->execute([':sku' => $sku]);
+                $item = $stmt->fetch();
+
+                if (!$item && is_numeric($sku)) {
+                    $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                    $stmt->execute([':id' => intval($sku)]);
+                    $item = $stmt->fetch();
+                }
+
+                if (!$item) {
+                    $rowErrors[] = "Row #{$lineNum}: Product SKU '{$sku}' was not found in catalog.";
+                    continue;
+                }
+
+                $resolvedSku = $item->item_code ?? ('SKU-' . $item->id);
+                $cartKey = $item->id . '_' . md5($resolvedSku . '_');
+                $existingQty = isset($_SESSION['ec_cart'][$cartKey]) ? (int)$_SESSION['ec_cart'][$cartKey]['qty'] : 0;
+                $targetQty = $existingQty + $qty;
+
+                // Enforce MOQ, pack multiples, and resolve tiered volume pricing
+                $ruleResult = resolveItemPricingAndRules($db, $item, $targetQty, $userRole);
+                if (!$ruleResult['is_valid_qty']) {
+                    $rowErrors[] = "Row #{$lineNum} ('{$sku}'): " . $ruleResult['qty_error'];
+                    continue;
+                }
+
+                $retailPrice = getItemRetailPrice($item);
+                $wholesalePrice = getItemWholesalePrice($item);
+
+                $_SESSION['ec_cart'][$cartKey] = [
+                    'item_id' => $item->id,
+                    'name' => $item->name,
+                    'sku' => $resolvedSku,
+                    'attribute' => '',
+                    'price' => $ruleResult['unit_price'],
+                    'base_price' => ($ruleResult['base_wholesale_price'] > 0) ? $ruleResult['base_wholesale_price'] : $retailPrice,
+                    'retail_price' => $retailPrice,
+                    'wholesale_price' => $wholesalePrice,
+                    'tier_applied' => $ruleResult['tier_applied'] ? (array)$ruleResult['tier_applied'] : null,
+                    'moq' => $ruleResult['moq'],
+                    'pack_quantity' => $ruleResult['pack_quantity'],
+                    'qty' => $targetQty,
+                    'image_path' => $item->image_path
+                ];
+
+                $addedCount++;
+                $addedQtyTotal += $qty;
+            }
+
+            if ($addedCount > 0) {
+                setFlashSuccess("Quick-Order: Successfully added {$addedCount} product line(s) ({$addedQtyTotal} total units) to your shopping bag.");
+            }
+
+            if (!empty($rowErrors)) {
+                $errDisplay = array_slice($rowErrors, 0, 10);
+                $extraCount = count($rowErrors) - count($errDisplay);
+                setFlashError("Some rows were skipped:<br>" . implode("<br>", $errDisplay) . ($extraCount > 0 ? "<br>...and {$extraCount} more row issues." : ""));
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            header('Location: index.php?p=cart');
+            exit;
+        }
+
+        // 8. WHOLESALE CSV BULK ORDER UPLOAD
+        if ($action === 'quick_order_csv') {
+            if ($userRole !== 'wholesaler') {
+                setFlashError('CSV Bulk Ordering is reserved exclusively for verified wholesale partners.');
+                header('Location: index.php?p=login');
+                exit;
+            }
+
+            if (!isset($_FILES['csv_file']) || $_FILES['csv_file']['error'] !== UPLOAD_ERR_OK) {
+                setFlashError('Please choose a valid CSV file to upload.');
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            $fileTmp = $_FILES['csv_file']['tmp_name'];
+            $fileName = $_FILES['csv_file']['name'];
+            $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+
+            if ($ext !== 'csv' && $ext !== 'txt') {
+                setFlashError('Invalid file format. Please upload a standard comma-separated (.csv) file.');
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            $handle = @fopen($fileTmp, 'r');
+            if (!$handle) {
+                setFlashError('Failed to read the uploaded CSV file. Please verify file permissions.');
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            $addedCount = 0;
+            $addedQtyTotal = 0;
+            $csvErrors = [];
+            $lineNum = 0;
+
+            $skuColIdx = 0;
+            $qtyColIdx = 1;
+            $isHeaderChecked = false;
+
+            while (($data = fgetcsv($handle, 2048, ',')) !== false) {
+                $lineNum++;
+                if (empty($data) || (count($data) === 1 && trim($data[0]) === '')) {
+                    continue; // Skip blank lines
+                }
+
+                // Check first line for column header names
+                if (!$isHeaderChecked) {
+                    $isHeaderChecked = true;
+                    $header0 = strtolower(trim($data[0] ?? ''));
+                    $header1 = strtolower(trim($data[1] ?? ''));
+                    if (in_array($header0, ['sku', 'item_code', 'code', 'product_sku', 'item']) ||
+                        in_array($header1, ['qty', 'quantity', 'count', 'amount', 'units'])) {
+                        foreach ($data as $idx => $colName) {
+                            $cleaned = strtolower(trim($colName));
+                            if (in_array($cleaned, ['sku', 'item_code', 'code', 'product_sku', 'item'])) {
+                                $skuColIdx = $idx;
+                            } elseif (in_array($cleaned, ['qty', 'quantity', 'count', 'units'])) {
+                                $qtyColIdx = $idx;
+                            }
+                        }
+                        continue; // Skip header row
+                    }
+                }
+
+                $rawSku = trim($data[$skuColIdx] ?? '');
+                $rawQty = trim($data[$qtyColIdx] ?? '');
+
+                if ($rawSku === '' && $rawQty === '') {
+                    continue;
+                }
+
+                $qty = intval($rawQty);
+                if ($rawSku === '') {
+                    $csvErrors[] = "CSV Line #{$lineNum}: Missing SKU.";
+                    continue;
+                }
+                if ($qty <= 0) {
+                    $csvErrors[] = "CSV Line #{$lineNum} ('{$rawSku}'): Invalid quantity '{$rawQty}'. Must be a positive integer.";
+                    continue;
+                }
+
+                // Look up item
+                $stmt = $db->prepare("SELECT * FROM items WHERE item_code = :sku OR (barcode IS NOT NULL AND barcode = :sku) LIMIT 1");
+                $stmt->execute([':sku' => $rawSku]);
+                $item = $stmt->fetch();
+
+                if (!$item && is_numeric($rawSku)) {
+                    $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                    $stmt->execute([':id' => intval($rawSku)]);
+                    $item = $stmt->fetch();
+                }
+
+                if (!$item) {
+                    $csvErrors[] = "CSV Line #{$lineNum}: Product SKU '{$rawSku}' was not found in catalog.";
+                    continue;
+                }
+
+                $resolvedSku = $item->item_code ?? ('SKU-' . $item->id);
+                $cartKey = $item->id . '_' . md5($resolvedSku . '_');
+                $existingQty = isset($_SESSION['ec_cart'][$cartKey]) ? (int)$_SESSION['ec_cart'][$cartKey]['qty'] : 0;
+                $targetQty = $existingQty + $qty;
+
+                // Validate pricing and wholesale rules
+                $ruleResult = resolveItemPricingAndRules($db, $item, $targetQty, $userRole);
+                if (!$ruleResult['is_valid_qty']) {
+                    $csvErrors[] = "CSV Line #{$lineNum} ('{$rawSku}'): " . $ruleResult['qty_error'];
+                    continue;
+                }
+
+                $retailPrice = getItemRetailPrice($item);
+                $wholesalePrice = getItemWholesalePrice($item);
+
+                $_SESSION['ec_cart'][$cartKey] = [
+                    'item_id' => $item->id,
+                    'name' => $item->name,
+                    'sku' => $resolvedSku,
+                    'attribute' => '',
+                    'price' => $ruleResult['unit_price'],
+                    'base_price' => ($ruleResult['base_wholesale_price'] > 0) ? $ruleResult['base_wholesale_price'] : $retailPrice,
+                    'retail_price' => $retailPrice,
+                    'wholesale_price' => $wholesalePrice,
+                    'tier_applied' => $ruleResult['tier_applied'] ? (array)$ruleResult['tier_applied'] : null,
+                    'moq' => $ruleResult['moq'],
+                    'pack_quantity' => $ruleResult['pack_quantity'],
+                    'qty' => $targetQty,
+                    'image_path' => $item->image_path
+                ];
+
+                $addedCount++;
+                $addedQtyTotal += $qty;
+            }
+            @fclose($handle);
+
+            if ($addedCount > 0) {
+                setFlashSuccess("CSV Upload Complete: Added {$addedCount} product line(s) ({$addedQtyTotal} total units) to your shopping bag.");
+            }
+
+            if (!empty($csvErrors)) {
+                $errDisplay = array_slice($csvErrors, 0, 10);
+                $extraCount = count($csvErrors) - count($errDisplay);
+                setFlashError("CSV Upload notices:<br>" . implode("<br>", $errDisplay) . ($extraCount > 0 ? "<br>...and {$extraCount} more row issues." : ""));
+                header('Location: index.php?p=quick-order');
+                exit;
+            }
+
+            header('Location: index.php?p=cart');
+            exit;
+        }
+
+        // 9. 1-CLICK PAST ORDER REORDER
+        if ($action === 'reorder_order') {
+            if (!$isLoggedIn) {
+                setFlashError('Please sign in to reorder from past purchases.');
+                header('Location: index.php?p=login');
+                exit;
+            }
+
+            $orderId = intval($_POST['order_id'] ?? 0);
+            if ($orderId <= 0) {
+                setFlashError('Invalid order reference specified.');
+                header('Location: index.php?p=account');
+                exit;
+            }
+
+            // Verify order ownership strictly scoped to current buyer
+            $order = null;
+            if ($userRole === 'wholesaler') {
+                $stmt = $db->prepare("SELECT * FROM sales_orders WHERE id = :id AND customer_id = :cid LIMIT 1");
+                $stmt->execute([':id' => $orderId, ':cid' => (int)$_SESSION['ec_customer_id']]);
+                $order = $stmt->fetch();
+            } else {
+                $rStmt = $db->prepare("SELECT * FROM ecommerce_retail_customers WHERE id = :id LIMIT 1");
+                $rStmt->execute([':id' => (int)$_SESSION['ec_user_id']]);
+                $retailUser = $rStmt->fetch();
+
+                $retailPhone = $retailUser->phone ?? '';
+                $retailName = $retailUser->name ?? '';
+                $uidTag = '%[Retail UID: ' . (int)$_SESSION['ec_user_id'] . ']%';
+
+                $stmt = $db->prepare("
+                    SELECT * FROM sales_orders 
+                    WHERE id = :id 
+                      AND (
+                        notes LIKE :uid_tag 
+                        OR (customer_phone = :phone AND customer_phone != '') 
+                        OR (customer_name = :name AND customer_name != '')
+                      )
+                    LIMIT 1
+                ");
+                $stmt->execute([
+                    ':id' => $orderId,
+                    ':uid_tag' => $uidTag,
+                    ':phone' => $retailPhone,
+                    ':name' => $retailName
+                ]);
+                $order = $stmt->fetch();
+            }
+
+            if (!$order) {
+                setFlashError('Order not found or unauthorized access.');
+                header('Location: index.php?p=account');
+                exit;
+            }
+
+            // Fetch line items for this order
+            $itemStmt = $db->prepare("SELECT * FROM sales_order_items WHERE sales_order_id = :oid ORDER BY id ASC");
+            $itemStmt->execute([':oid' => $orderId]);
+            $orderItems = $itemStmt->fetchAll();
+
+            if (empty($orderItems)) {
+                setFlashError('No line items found for the requested order.');
+                header('Location: index.php?p=account');
+                exit;
+            }
+
+            $reorderedCount = 0;
+            $reorderNotices = [];
+
+            foreach ($orderItems as $line) {
+                // Find live item in catalog
+                $liveItem = null;
+                if (!empty($line->item_id)) {
+                    $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                    $stmt->execute([':id' => $line->item_id]);
+                    $liveItem = $stmt->fetch();
+                }
+                if (!$liveItem && !empty($line->sku)) {
+                    $stmt = $db->prepare("SELECT * FROM items WHERE item_code = :sku LIMIT 1");
+                    $stmt->execute([':sku' => $line->sku]);
+                    $liveItem = $stmt->fetch();
+                }
+
+                if (!$liveItem) {
+                    $reorderNotices[] = "Product '{$line->name}' is no longer active in the catalog and was skipped.";
+                    continue;
+                }
+
+                $orderQty = max(1, (int)$line->qty);
+                $resolvedSku = $liveItem->item_code ?? $line->sku;
+                $cartKey = $liveItem->id . '_' . md5($resolvedSku . '_');
+
+                // Re-resolve rules with live catalog pricing, MOQ, and pack multiples
+                $rule = resolveItemPricingAndRules($db, $liveItem, $orderQty, $userRole);
+                $targetQty = $orderQty;
+
+                if (!$rule['is_valid_qty']) {
+                    // Auto-adjust quantity to satisfy current MOQ or pack multiple
+                    $minRequired = max($orderQty, $rule['moq']);
+                    if ($rule['pack_quantity'] > 1 && ($minRequired % $rule['pack_quantity']) !== 0) {
+                        $targetQty = (int)(ceil($minRequired / $rule['pack_quantity']) * $rule['pack_quantity']);
+                    } else {
+                        $targetQty = $minRequired;
+                    }
+                    $rule = resolveItemPricingAndRules($db, $liveItem, $targetQty, $userRole);
+                    $reorderNotices[] = "'{$liveItem->name}' quantity adjusted from {$orderQty} to {$targetQty} to meet current pack & MOQ rules.";
+                }
+
+                // Check if unit price changed since previous order
+                if (abs((float)$rule['unit_price'] - (float)$line->billing_price) > 0.01) {
+                    $reorderNotices[] = "'{$liveItem->name}' unit price updated: Rs. " . number_format($rule['unit_price'], 2) . " (previous: Rs. " . number_format($line->billing_price, 2) . ").";
+                }
+
+                $retailPrice = getItemRetailPrice($liveItem);
+                $wholesalePrice = getItemWholesalePrice($liveItem);
+
+                $_SESSION['ec_cart'][$cartKey] = [
+                    'item_id' => $liveItem->id,
+                    'name' => $liveItem->name,
+                    'sku' => $resolvedSku,
+                    'attribute' => '',
+                    'price' => $rule['unit_price'],
+                    'base_price' => ($rule['base_wholesale_price'] > 0) ? $rule['base_wholesale_price'] : $retailPrice,
+                    'retail_price' => $retailPrice,
+                    'wholesale_price' => $wholesalePrice,
+                    'tier_applied' => $rule['tier_applied'] ? (array)$rule['tier_applied'] : null,
+                    'moq' => $rule['moq'],
+                    'pack_quantity' => $rule['pack_quantity'],
+                    'qty' => $targetQty,
+                    'image_path' => $liveItem->image_path
+                ];
+
+                $reorderedCount++;
+            }
+
+            if ($reorderedCount > 0) {
+                $msg = "Reorder Success: Loaded {$reorderedCount} item(s) from Order #{$order->order_number} into your shopping bag.";
+                if (!empty($reorderNotices)) {
+                    $msg .= "<br><small style='opacity: 0.95;'>" . implode("<br>", $reorderNotices) . "</small>";
+                }
+                setFlashSuccess($msg);
+                header('Location: index.php?p=cart');
+                exit;
+            } else {
+                setFlashError("Could not reorder items: " . implode("<br>", $reorderNotices));
+                header('Location: index.php?p=account');
+                exit;
+            }
+        }
     }
 }
 
@@ -712,6 +1180,135 @@ try {
 } catch (Exception $e) {
     logEcError("Failed to fetch categories: " . $e->getMessage());
     $categories = [];
+}
+
+// Wholesale Quick-Order Catalog Data
+$quickOrderCatalog = [];
+$quickOrderLookupJson = '{}';
+if ($page === 'quick-order' && $userRole === 'wholesaler' && $db) {
+    try {
+        $qStmt = $db->query("
+            SELECT id, name, item_code, wholesale_price, selling_price, price, wholesale_moq, pack_quantity, quantity_on_hand 
+            FROM items 
+            WHERE (status IS NULL OR status = '' OR status = 'active' OR status != 'deleted')
+            ORDER BY name ASC 
+            LIMIT 500
+        ");
+        $quickOrderCatalog = $qStmt->fetchAll() ?: [];
+        $lookupMap = [];
+        foreach ($quickOrderCatalog as $qItem) {
+            $skuKey = trim($qItem->item_code ?? ('SKU-' . $qItem->id));
+            $pack = (int)($qItem->pack_quantity ?? 1);
+            if ($pack < 1) $pack = 1;
+            $moq = (int)($qItem->wholesale_moq ?? 1);
+            if ($moq < 1) $moq = 1;
+            $minQty = max($moq, $pack);
+            $wPrice = getItemWholesalePrice($qItem);
+            if ($wPrice <= 0) $wPrice = getItemRetailPrice($qItem);
+
+            $lookupMap[$skuKey] = [
+                'id' => (int)$qItem->id,
+                'name' => $qItem->name,
+                'sku' => $skuKey,
+                'moq' => $moq,
+                'pack' => $pack,
+                'min_qty' => $minQty,
+                'price' => $wPrice,
+                'stock' => (int)($qItem->quantity_on_hand ?? 0)
+            ];
+        }
+        $quickOrderLookupJson = json_encode($lookupMap);
+    } catch (Exception $e) {
+        logEcError("Failed to fetch quick-order catalog items: " . $e->getMessage());
+        $quickOrderCatalog = [];
+        $quickOrderLookupJson = '{}';
+    }
+}
+
+// Buyer Account Portal Data
+$accountUser = null;
+$customerRecord = null;
+$wholesalerRequest = null;
+$accountOrders = [];
+$orderItemsMap = [];
+
+if ($page === 'account') {
+    if (!$isLoggedIn) {
+        header('Location: index.php?p=login');
+        exit;
+    }
+
+    if ($db) {
+        try {
+            if ($userRole === 'wholesaler') {
+                $cid = (int)$_SESSION['ec_customer_id'];
+                $cStmt = $db->prepare("SELECT * FROM customers WHERE id = :id LIMIT 1");
+                $cStmt->execute([':id' => $cid]);
+                $customerRecord = $cStmt->fetch();
+
+                $reqStmt = $db->prepare("SELECT * FROM wholesaler_requests WHERE linked_customer_id = :cid OR email_address = :email LIMIT 1");
+                $reqStmt->execute([':cid' => $cid, ':email' => ($customerRecord->email ?? '')]);
+                $wholesalerRequest = $reqStmt->fetch();
+
+                $oStmt = $db->prepare("
+                    SELECT so.*, 
+                           (SELECT COUNT(*) FROM sales_order_items soi WHERE soi.sales_order_id = so.id) AS item_count 
+                    FROM sales_orders so 
+                    WHERE so.customer_id = :cid 
+                    ORDER BY so.id DESC
+                ");
+                $oStmt->execute([':cid' => $cid]);
+                $accountOrders = $oStmt->fetchAll() ?: [];
+            } else {
+                $uid = (int)$_SESSION['ec_user_id'];
+                $rStmt = $db->prepare("SELECT * FROM ecommerce_retail_customers WHERE id = :id LIMIT 1");
+                $rStmt->execute([':id' => $uid]);
+                $accountUser = $rStmt->fetch();
+
+                $rPhone = $accountUser->phone ?? '';
+                $rName = $accountUser->name ?? '';
+                $uidTag = '%[Retail UID: ' . $uid . ']%';
+
+                $oStmt = $db->prepare("
+                    SELECT so.*, 
+                           (SELECT COUNT(*) FROM sales_order_items soi WHERE soi.sales_order_id = so.id) AS item_count 
+                    FROM sales_orders so 
+                    WHERE (
+                        so.notes LIKE :uid_tag 
+                        OR (so.customer_phone = :phone AND so.customer_phone != '') 
+                        OR (so.customer_name = :name AND so.customer_name != '')
+                    )
+                    ORDER BY so.id DESC
+                ");
+                $oStmt->execute([
+                    ':uid_tag' => $uidTag,
+                    ':phone' => $rPhone,
+                    ':name' => $rName
+                ]);
+                $accountOrders = $oStmt->fetchAll() ?: [];
+            }
+
+            // Pre-load line items for all orders to support fast accordion view without latency
+            if (!empty($accountOrders)) {
+                $orderIds = array_map(function($o) { return (int)$o->id; }, $accountOrders);
+                $inPlaceholders = implode(',', array_fill(0, count($orderIds), '?'));
+                $itemsStmt = $db->prepare("
+                    SELECT soi.*, i.image_path 
+                    FROM sales_order_items soi 
+                    LEFT JOIN items i ON i.id = soi.item_id 
+                    WHERE soi.sales_order_id IN ($inPlaceholders) 
+                    ORDER BY soi.id ASC
+                ");
+                $itemsStmt->execute($orderIds);
+                $allLines = $itemsStmt->fetchAll() ?: [];
+                foreach ($allLines as $line) {
+                    $orderItemsMap[$line->sales_order_id][] = $line;
+                }
+            }
+        } catch (Exception $e) {
+            logEcError("Failed to fetch buyer account portal data: " . $e->getMessage());
+        }
+    }
 }
 
 ?>
@@ -1815,6 +2412,116 @@ try {
             
             .auth-container { padding: 32px 20px; margin: 40px auto; border: none; box-shadow: none; background: transparent; }
         }
+
+        /* QUICK-ORDER & BUYER ACCOUNT PORTAL STYLES */
+        .btn-sm {
+            padding: 7px 16px;
+            font-size: 12px;
+            letter-spacing: 0.3px;
+        }
+        .quick-order-tabs {
+            display: flex;
+            gap: 12px;
+            margin-bottom: 24px;
+            border-bottom: 1px solid var(--border-light);
+            padding-bottom: 12px;
+        }
+        .tab-btn {
+            background: none;
+            border: none;
+            padding: 10px 20px;
+            font-size: 14px;
+            font-weight: 500;
+            color: var(--text-muted);
+            border-radius: var(--radius-sm);
+            cursor: pointer;
+            transition: var(--transition-smooth);
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .tab-btn:hover {
+            color: var(--text-main);
+            background: var(--bg-subtle);
+        }
+        .tab-btn.active {
+            color: var(--text-inverse);
+            background: var(--brand-primary);
+        }
+        .matrix-row {
+            transition: background 0.2s ease;
+        }
+        .matrix-row:hover {
+            background: rgba(44, 74, 62, 0.02);
+        }
+        .matrix-sku-preview {
+            font-size: 12px;
+            color: var(--text-muted);
+            margin-top: 4px;
+            line-height: 1.3;
+        }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: var(--radius-full);
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            text-transform: uppercase;
+        }
+        .status-pending { background: #FEF3C7; color: #92400E; }
+        .status-approved, .status-completed { background: #D1FAE5; color: #065F46; }
+        .status-transferred { background: #DBEAFE; color: #1E40AF; }
+        .status-cancelled { background: #FEE2E2; color: #991B1B; }
+
+        .account-grid {
+            display: grid;
+            grid-template-columns: 320px 1fr;
+            gap: 32px;
+            margin-bottom: 64px;
+            align-items: start;
+        }
+        @media (max-width: 900px) {
+            .account-grid { grid-template-columns: 1fr; }
+        }
+        .profile-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-light);
+            border-radius: var(--radius-sm);
+            padding: 28px;
+            box-shadow: var(--shadow-sm);
+        }
+        .profile-header {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            margin-bottom: 24px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid var(--border-light);
+        }
+        .profile-avatar {
+            width: 52px;
+            height: 52px;
+            border-radius: 50%;
+            background: var(--brand-primary);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 22px;
+            flex-shrink: 0;
+        }
+        .order-details-pane {
+            display: none;
+            background: var(--bg-body);
+            padding: 16px 24px;
+            border-top: 1px solid var(--border-light);
+        }
+        .order-details-pane.open {
+            display: block;
+        }
     </style>
 </head>
 <body data-theme="light">
@@ -1844,6 +2551,7 @@ try {
                 <a href="index.php?p=shop" class="nav-link <?= $page === 'shop' ? 'active' : '' ?>">Collections</a>
                 
                 <?php if ($userRole === 'wholesaler'): ?>
+                    <a href="index.php?p=quick-order" class="nav-link <?= $page === 'quick-order' ? 'active' : '' ?>"><i class="ph ph-lightning"></i> Quick Order</a>
                     <span class="role-badge"><i class="ph ph-briefcase"></i> Corporate Partner</span>
                 <?php elseif ($userRole === 'retail'): ?>
                     <span class="role-badge"><i class="ph ph-user"></i> Member</span>
@@ -1859,6 +2567,9 @@ try {
                 </button>
                 
                 <?php if ($isLoggedIn): ?>
+                    <a href="index.php?p=account" class="icon-btn <?= $page === 'account' ? 'active' : '' ?>" title="My Account (<?= htmlspecialchars($userName) ?>)">
+                        <i class="ph ph-user-circle"></i>
+                    </a>
                     <a href="index.php?logout=1" class="icon-btn" title="Sign out <?= htmlspecialchars($userName) ?>">
                         <i class="ph ph-sign-out"></i>
                     </a>
@@ -1891,6 +2602,12 @@ try {
         <div class="drawer-links">
             <a href="index.php?p=home" class="<?= $page === 'home' ? 'active' : '' ?>">Home</a>
             <a href="index.php?p=shop" class="<?= $page === 'shop' ? 'active' : '' ?>">Collections</a>
+            <?php if ($userRole === 'wholesaler'): ?>
+                <a href="index.php?p=quick-order" class="<?= $page === 'quick-order' ? 'active' : '' ?>"><i class="ph ph-lightning"></i> Quick Order</a>
+            <?php endif; ?>
+            <?php if ($isLoggedIn): ?>
+                <a href="index.php?p=account" class="<?= $page === 'account' ? 'active' : '' ?>"><i class="ph ph-user-circle"></i> My Account</a>
+            <?php endif; ?>
             <?php if (!$isLoggedIn && $userRole !== 'wholesaler'): ?>
                 <a href="index.php?p=wholesaler-request" class="<?= $page === 'wholesaler-request' ? 'active' : '' ?>">Corporate Gifting</a>
             <?php endif; ?>
@@ -3046,6 +3763,616 @@ try {
                 </div>
             </div>
 
+        <?php
+        // ==========================================
+        // PAGE: WHOLESALE QUICK-ORDER MATRIX & CSV UPLOAD
+        // ==========================================
+        elseif ($page === 'quick-order'):
+        ?>
+            <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px;">
+                <div>
+                    <h1>Wholesale Quick-Order Matrix</h1>
+                    <p>Rapid bulk order processing and manifest uploads for corporate buyers</p>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <a href="index.php?p=shop" class="btn btn-outline btn-sm"><i class="ph ph-storefront"></i> Browse Catalog</a>
+                    <a href="index.php?p=cart" class="btn btn-primary btn-sm"><i class="ph ph-shopping-bag"></i> View Bag (<?= count($_SESSION['ec_cart']) ?>)</a>
+                </div>
+            </div>
+
+            <?php if ($userRole !== 'wholesaler'): ?>
+                <div class="auth-container" style="max-width: 580px; text-align: center; margin: 40px auto;">
+                    <div style="font-size: 56px; color: var(--brand-accent); margin-bottom: 20px;">
+                        <i class="ph-light ph-lock-key"></i>
+                    </div>
+                    <h2 style="margin-bottom: 16px;">Corporate Partner Access Required</h2>
+                    <p style="color: var(--text-muted); line-height: 1.6; margin-bottom: 32px;">
+                        The Wholesale Quick-Order Matrix and CSV Manifest Upload tools are reserved exclusively for approved corporate partners with wholesale volume pricing.
+                    </p>
+                    <div style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap;">
+                        <a href="index.php?p=login" class="btn btn-primary"><i class="ph ph-sign-in"></i> Sign In to Account</a>
+                        <a href="index.php?p=wholesaler-request" class="btn btn-outline"><i class="ph ph-briefcase"></i> Apply for Wholesale Access</a>
+                    </div>
+                </div>
+            <?php else: ?>
+                <!-- Quick Order Tabs -->
+                <div class="quick-order-tabs">
+                    <button type="button" class="tab-btn active" id="tabBtnMatrix" onclick="switchQuickTab('matrix')">
+                        <i class="ph ph-table"></i> SKU Order Grid
+                    </button>
+                    <button type="button" class="tab-btn" id="tabBtnCsv" onclick="switchQuickTab('csv')">
+                        <i class="ph ph-file-csv"></i> CSV Manifest Upload
+                    </button>
+                </div>
+
+                <!-- Tab 1: SKU Grid Order Matrix -->
+                <div id="panelMatrix" style="display: block;">
+                    <div style="background: var(--bg-card); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 24px; margin-bottom: 24px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+                            <div>
+                                <h3 style="font-size: 18px; margin-bottom: 4px;">Direct SKU Entry Grid</h3>
+                                <p style="font-size: 13px; color: var(--text-muted);">Enter product codes and target quantities. Pack multiples and tiered pricing calculate in real time.</p>
+                            </div>
+                            <div style="display: flex; gap: 8px;">
+                                <button type="button" class="btn btn-outline btn-sm" onclick="addMatrixRows(5)">
+                                    <i class="ph ph-plus-circle"></i> Add 5 More Rows
+                                </button>
+                                <button type="button" class="btn btn-outline btn-sm" onclick="clearMatrixRows()">
+                                    <i class="ph ph-trash"></i> Clear All
+                                </button>
+                            </div>
+                        </div>
+
+                        <form action="index.php?p=quick-order" method="POST" id="quickOrderMatrixForm">
+                            <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
+                            <input type="hidden" name="action" value="quick_order_matrix">
+
+                            <div class="cart-table-wrap" style="margin-bottom: 20px;">
+                                <table class="table" id="matrixTable">
+                                    <thead>
+                                        <tr>
+                                            <th style="width: 45px;">#</th>
+                                            <th style="width: 230px;">SKU / Item Code</th>
+                                            <th>Product Details & Packaging Rules</th>
+                                            <th style="width: 140px;">Quantity</th>
+                                            <th style="width: 130px;">Unit Price</th>
+                                            <th style="width: 140px; text-align: right;">Line Total</th>
+                                            <th style="width: 50px; text-align: center;"></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="matrixTableBody">
+                                        <?php for ($r = 0; $r < 6; $r++): ?>
+                                            <tr class="matrix-row" id="row_<?= $r ?>">
+                                                <td style="color: var(--text-muted); font-size: 13px;"><?= $r + 1 ?></td>
+                                                <td data-label="SKU">
+                                                    <input type="text" name="items[<?= $r ?>][sku]" class="form-control matrix-sku-input" 
+                                                           list="quickSkuList" placeholder="Enter SKU..." 
+                                                           oninput="onMatrixSkuChange(<?= $r ?>)" onchange="onMatrixSkuChange(<?= $r ?>)" autocomplete="off">
+                                                </td>
+                                                <td data-label="Product">
+                                                    <div id="meta_name_<?= $r ?>" style="font-weight: 500; font-size: 14px; color: var(--text-muted);">Select or type SKU</div>
+                                                    <div id="meta_rules_<?= $r ?>" class="matrix-sku-preview"></div>
+                                                </td>
+                                                <td data-label="Quantity">
+                                                    <input type="number" name="items[<?= $r ?>][qty]" class="form-control matrix-qty-input" 
+                                                           id="qty_<?= $r ?>" min="1" step="1" placeholder="0" 
+                                                           oninput="onMatrixQtyChange(<?= $r ?>)">
+                                                </td>
+                                                <td data-label="Unit Price">
+                                                    <span id="price_<?= $r ?>" style="font-weight: 500; font-size: 14px;">—</span>
+                                                </td>
+                                                <td data-label="Line Total" style="text-align: right;">
+                                                    <span id="subtotal_<?= $r ?>" style="font-weight: 600; font-size: 14px;">Rs. 0.00</span>
+                                                </td>
+                                                <td style="text-align: center;">
+                                                    <button type="button" class="icon-btn" onclick="clearMatrixRow(<?= $r ?>)" title="Clear line" style="color: var(--text-muted); font-size: 18px;">
+                                                        <i class="ph ph-x-circle"></i>
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        <?php endfor; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; background: var(--bg-subtle); padding: 20px 24px; border-radius: var(--radius-sm);">
+                                <div>
+                                    <span style="font-size: 13px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;">Estimated Matrix Total:</span>
+                                    <div id="matrixGrandTotal" style="font-family: var(--font-heading); font-size: 24px; font-weight: 600; color: var(--text-main); margin-top: 2px;">Rs. 0.00</div>
+                                </div>
+                                <button type="submit" class="btn btn-primary" style="padding: 14px 32px; font-size: 14px;">
+                                    <i class="ph ph-shopping-bag"></i> Add Valid Rows to Shopping Bag
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Tab 2: CSV Upload -->
+                <div id="panelCsv" style="display: none;">
+                    <div style="display: grid; grid-template-columns: 1fr 340px; gap: 32px; align-items: start; margin-bottom: 40px;">
+                        <div style="background: var(--bg-card); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 32px;">
+                            <h3 style="font-size: 20px; margin-bottom: 8px;">Upload Wholesale Purchase Manifest</h3>
+                            <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 24px; line-height: 1.6;">
+                                Upload a spreadsheet manifest in CSV format. The system will automatically validate each SKU, confirm MOQ and pack multiples, calculate tiered pricing, and merge lines into your shopping bag.
+                            </p>
+
+                            <form action="index.php?p=quick-order" method="POST" enctype="multipart/form-data">
+                                <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
+                                <input type="hidden" name="action" value="quick_order_csv">
+
+                                <div class="form-group" style="margin-bottom: 24px;">
+                                    <label class="form-label" style="font-weight: 600;">Select .CSV File *</label>
+                                    <div style="border: 2px dashed var(--border-strong); border-radius: var(--radius-sm); padding: 36px 20px; text-align: center; background: var(--bg-body); cursor: pointer;" onclick="document.getElementById('csvFileInput').click();">
+                                        <i class="ph-light ph-file-csv" style="font-size: 48px; color: var(--brand-accent); margin-bottom: 12px; display: block;"></i>
+                                        <div style="font-size: 15px; font-weight: 500; margin-bottom: 6px;" id="csvFileLabel">Click or drop CSV file here</div>
+                                        <div style="font-size: 12px; color: var(--text-muted);">Max file size: 5MB (.csv, comma delimited)</div>
+                                        <input type="file" name="csv_file" id="csvFileInput" accept=".csv,text/csv,text/plain" required style="display: none;" onchange="onCsvFileSelected(this)">
+                                    </div>
+                                </div>
+
+                                <button type="submit" class="btn btn-primary" style="width: 100%; padding: 14px; font-size: 14px;">
+                                    <i class="ph ph-upload-simple"></i> Validate & Import Manifest
+                                </button>
+                            </form>
+                        </div>
+
+                        <!-- CSV Guidelines & Template -->
+                        <div style="background: var(--bg-card); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 28px;">
+                            <h4 style="font-size: 16px; margin-bottom: 14px; display: flex; align-items: center; gap: 8px;">
+                                <i class="ph ph-info" style="color: var(--brand-accent);"></i> CSV Formatting Guide
+                            </h4>
+                            <p style="font-size: 13px; color: var(--text-muted); line-height: 1.6; margin-bottom: 16px;">
+                                Your CSV file must contain at least two columns: <strong>SKU</strong> and <strong>Quantity</strong>. Headers are optional.
+                            </p>
+                            
+                            <div style="background: var(--bg-body); padding: 12px; border-radius: var(--radius-sm); font-family: monospace; font-size: 12px; margin-bottom: 20px; line-height: 1.5; border: 1px solid var(--border-light);">
+                                sku,qty<br>
+                                SKU-A101,24<br>
+                                SKU-B202,50<br>
+                                SKU-C303,120
+                            </div>
+
+                            <a href="data:text/csv;charset=utf-8,sku%2Cqty%0A<?= !empty($quickOrderCatalog[0]->item_code) ? urlencode($quickOrderCatalog[0]->item_code) : 'SAMPLE-SKU' ?>%2C24%0A" 
+                               download="wholesale_order_template.csv" class="btn btn-outline" style="width: 100%; font-size: 12px; padding: 10px;">
+                                <i class="ph ph-download-simple"></i> Download Template CSV
+                            </a>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Datalist for fast SKU auto-suggestion -->
+                <datalist id="quickSkuList">
+                    <?php foreach ($quickOrderCatalog as $qItem): 
+                        $code = htmlspecialchars($qItem->item_code ?? ('SKU-' . $qItem->id));
+                        $lbl = htmlspecialchars($qItem->name) . " (MOQ: " . ($qItem->wholesale_moq ?? 1) . ", Pack: " . ($qItem->pack_quantity ?? 1) . ")";
+                    ?>
+                        <option value="<?= $code ?>"><?= $lbl ?></option>
+                    <?php endforeach; ?>
+                </datalist>
+
+                <!-- Client-Side Lookup Script for Matrix Grid -->
+                <script>
+                    const catalogLookup = <?= $quickOrderLookupJson ?>;
+
+                    function switchQuickTab(tab) {
+                        const btnMatrix = document.getElementById('tabBtnMatrix');
+                        const btnCsv = document.getElementById('tabBtnCsv');
+                        const panelMatrix = document.getElementById('panelMatrix');
+                        const panelCsv = document.getElementById('panelCsv');
+
+                        if (tab === 'csv') {
+                            btnMatrix.classList.remove('active');
+                            btnCsv.classList.add('active');
+                            panelMatrix.style.display = 'none';
+                            panelCsv.style.display = 'block';
+                        } else {
+                            btnCsv.classList.remove('active');
+                            btnMatrix.classList.add('active');
+                            panelCsv.style.display = 'none';
+                            panelMatrix.style.display = 'block';
+                        }
+                    }
+
+                    function onCsvFileSelected(input) {
+                        const label = document.getElementById('csvFileLabel');
+                        if (input.files && input.files[0]) {
+                            label.innerHTML = '<strong>' + input.files[0].name + '</strong> (' + (input.files[0].size / 1024).toFixed(1) + ' KB)';
+                            label.style.color = 'var(--brand-primary)';
+                        }
+                    }
+
+                    function onMatrixSkuChange(idx) {
+                        const row = document.getElementById('row_' + idx);
+                        if (!row) return;
+                        const skuInput = row.querySelector('.matrix-sku-input');
+                        const sku = skuInput.value.trim();
+                        const metaName = document.getElementById('meta_name_' + idx);
+                        const metaRules = document.getElementById('meta_rules_' + idx);
+                        const qtyInput = document.getElementById('qty_' + idx);
+                        const priceEl = document.getElementById('price_' + idx);
+
+                        if (!sku) {
+                            metaName.textContent = 'Select or type SKU';
+                            metaName.style.color = 'var(--text-muted)';
+                            metaRules.innerHTML = '';
+                            priceEl.textContent = '—';
+                            recalcMatrixGrandTotal();
+                            return;
+                        }
+
+                        const item = catalogLookup[sku];
+                        if (item) {
+                            metaName.textContent = item.name;
+                            metaName.style.color = 'var(--text-main)';
+                            let ruleBadge = '<span class="badge-cat" style="font-size:11px; margin-right:6px;"><i class="ph ph-shield-check"></i> MOQ: ' + item.moq + '</span>';
+                            if (item.pack > 1) {
+                                ruleBadge += '<span class="badge-cat" style="font-size:11px;"><i class="ph ph-package"></i> Pack: ' + item.pack + '</span>';
+                            }
+                            metaRules.innerHTML = ruleBadge;
+
+                            qtyInput.min = item.min_qty;
+                            qtyInput.step = item.pack;
+                            if (!qtyInput.value || parseInt(qtyInput.value) < item.min_qty) {
+                                qtyInput.value = item.min_qty;
+                            }
+                            priceEl.textContent = 'Rs. ' + item.price.toFixed(2);
+                            onMatrixQtyChange(idx);
+                        } else {
+                            metaName.textContent = 'Searching item in catalog...';
+                            metaName.style.color = 'var(--brand-accent)';
+                            metaRules.innerHTML = '<span style="color:var(--text-muted); font-size:11px;">Custom / Unlisted SKU</span>';
+                        }
+                        recalcMatrixGrandTotal();
+                    }
+
+                    function onMatrixQtyChange(idx) {
+                        const row = document.getElementById('row_' + idx);
+                        if (!row) return;
+                        const skuInput = row.querySelector('.matrix-sku-input');
+                        const sku = skuInput.value.trim();
+                        const qtyInput = document.getElementById('qty_' + idx);
+                        const subtotalEl = document.getElementById('subtotal_' + idx);
+                        const metaRules = document.getElementById('meta_rules_' + idx);
+
+                        const qty = parseInt(qtyInput.value) || 0;
+                        const item = catalogLookup[sku];
+
+                        if (item) {
+                            let warn = '';
+                            if (qty < item.min_qty) {
+                                warn = '<span style="color:var(--status-danger-text); font-size:11px;"><i class="ph ph-warning"></i> Min required: ' + item.min_qty + '</span>';
+                            } else if (item.pack > 1 && (qty % item.pack) !== 0) {
+                                const nextMul = Math.ceil(qty / item.pack) * item.pack;
+                                warn = '<span style="color:var(--status-danger-text); font-size:11px;"><i class="ph ph-warning"></i> Must be multiple of ' + item.pack + ' (e.g. ' + nextMul + ')</span>';
+                            }
+                            if (warn) {
+                                metaRules.innerHTML += '<div style="margin-top:4px;">' + warn + '</div>';
+                            }
+                            const total = item.price * qty;
+                            subtotalEl.textContent = 'Rs. ' + total.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                        } else {
+                            subtotalEl.textContent = 'Rs. 0.00';
+                        }
+                        recalcMatrixGrandTotal();
+                    }
+
+                    function clearMatrixRow(idx) {
+                        const row = document.getElementById('row_' + idx);
+                        if (!row) return;
+                        row.querySelector('.matrix-sku-input').value = '';
+                        document.getElementById('qty_' + idx).value = '';
+                        onMatrixSkuChange(idx);
+                    }
+
+                    function clearMatrixRows() {
+                        const rows = document.querySelectorAll('.matrix-row');
+                        rows.forEach((r, idx) => clearMatrixRow(idx));
+                    }
+
+                    function recalcMatrixGrandTotal() {
+                        let grand = 0;
+                        const rows = document.querySelectorAll('.matrix-row');
+                        rows.forEach((r, idx) => {
+                            const skuInput = r.querySelector('.matrix-sku-input');
+                            const sku = skuInput ? skuInput.value.trim() : '';
+                            const qtyInput = document.getElementById('qty_' + idx);
+                            const qty = qtyInput ? (parseInt(qtyInput.value) || 0) : 0;
+                            const item = catalogLookup[sku];
+                            if (item && qty > 0) {
+                                grand += item.price * qty;
+                            }
+                        });
+                        const grandEl = document.getElementById('matrixGrandTotal');
+                        if (grandEl) {
+                            grandEl.textContent = 'Rs. ' + grand.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                        }
+                    }
+
+                    function addMatrixRows(count) {
+                        const tbody = document.getElementById('matrixTableBody');
+                        if (!tbody) return;
+                        const currentCount = tbody.querySelectorAll('.matrix-row').length;
+                        for (let i = 0; i < count; i++) {
+                            const idx = currentCount + i;
+                            const tr = document.createElement('tr');
+                            tr.className = 'matrix-row';
+                            tr.id = 'row_' + idx;
+                            tr.innerHTML = `
+                                <td style="color: var(--text-muted); font-size: 13px;">${idx + 1}</td>
+                                <td data-label="SKU">
+                                    <input type="text" name="items[${idx}][sku]" class="form-control matrix-sku-input" 
+                                           list="quickSkuList" placeholder="Enter SKU..." 
+                                           oninput="onMatrixSkuChange(${idx})" onchange="onMatrixSkuChange(${idx})" autocomplete="off">
+                                </td>
+                                <td data-label="Product">
+                                    <div id="meta_name_${idx}" style="font-weight: 500; font-size: 14px; color: var(--text-muted);">Select or type SKU</div>
+                                    <div id="meta_rules_${idx}" class="matrix-sku-preview"></div>
+                                </td>
+                                <td data-label="Quantity">
+                                    <input type="number" name="items[${idx}][qty]" class="form-control matrix-qty-input" 
+                                           id="qty_${idx}" min="1" step="1" placeholder="0" 
+                                           oninput="onMatrixQtyChange(${idx})">
+                                </td>
+                                <td data-label="Unit Price">
+                                    <span id="price_${idx}" style="font-weight: 500; font-size: 14px;">—</span>
+                                </td>
+                                <td data-label="Line Total" style="text-align: right;">
+                                    <span id="subtotal_${idx}" style="font-weight: 600; font-size: 14px;">Rs. 0.00</span>
+                                </td>
+                                <td style="text-align: center;">
+                                    <button type="button" class="icon-btn" onclick="clearMatrixRow(${idx})" title="Clear line" style="color: var(--text-muted); font-size: 18px;">
+                                        <i class="ph ph-x-circle"></i>
+                                    </button>
+                                </td>
+                            `;
+                            tbody.appendChild(tr);
+                        }
+                    }
+                </script>
+            <?php endif; ?>
+
+        <?php
+        // ==========================================
+        // PAGE: BUYER ACCOUNT PORTAL & ORDER HISTORY
+        // ==========================================
+        elseif ($page === 'account'):
+        ?>
+            <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px;">
+                <div>
+                    <h1>Buyer Account Portal</h1>
+                    <p>Manage your account profile, review previous orders, and reorder with 1 click</p>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <?php if ($userRole === 'wholesaler'): ?>
+                        <a href="index.php?p=quick-order" class="btn btn-primary btn-sm"><i class="ph ph-lightning"></i> Quick Order Matrix</a>
+                    <?php else: ?>
+                        <a href="index.php?p=shop" class="btn btn-outline btn-sm"><i class="ph ph-storefront"></i> Explore Collections</a>
+                    <?php endif; ?>
+                    <a href="index.php?logout=1" class="btn btn-outline btn-sm"><i class="ph ph-sign-out"></i> Sign Out</a>
+                </div>
+            </div>
+
+            <div class="account-grid">
+                <!-- Profile Summary Sidebar -->
+                <div class="profile-card">
+                    <div class="profile-header">
+                        <div class="profile-avatar">
+                            <i class="<?= $userRole === 'wholesaler' ? 'ph ph-briefcase' : 'ph ph-user' ?>"></i>
+                        </div>
+                        <div>
+                            <div style="font-family: var(--font-heading); font-size: 18px; font-weight: 600; color: var(--text-main);">
+                                <?= htmlspecialchars($userName) ?>
+                            </div>
+                            <div style="margin-top: 4px;">
+                                <?php if ($userRole === 'wholesaler'): ?>
+                                    <span class="role-badge" style="font-size: 11px;"><i class="ph ph-shield-check"></i> Corporate Wholesale Partner</span>
+                                <?php else: ?>
+                                    <span class="role-badge" style="font-size: 11px;"><i class="ph ph-user"></i> Lumière Retail Member</span>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div style="display: flex; flex-direction: column; gap: 16px; font-size: 14px;">
+                        <?php if ($userRole === 'wholesaler' && $customerRecord): ?>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">ERP Customer ID</div>
+                                <div style="font-weight: 600;">#<?= htmlspecialchars($customerRecord->id) ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Email Address</div>
+                                <div><?= htmlspecialchars($customerRecord->email ?: 'Not specified') ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Phone Number</div>
+                                <div><?= htmlspecialchars($customerRecord->phone ?: 'Not specified') ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Billing / Delivery Address</div>
+                                <div><?= nl2br(htmlspecialchars($customerRecord->address ?: 'Not specified')) ?></div>
+                            </div>
+                            <?php if (!empty($customerRecord->credit_limit) && (float)$customerRecord->credit_limit > 0): ?>
+                                <div>
+                                    <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Approved Credit Limit</div>
+                                    <div style="font-weight: 600; color: var(--brand-primary);">Rs. <?= number_format($customerRecord->credit_limit, 2) ?></div>
+                                </div>
+                            <?php endif; ?>
+                        <?php elseif ($accountUser): ?>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Account Username</div>
+                                <div style="font-weight: 600;">@<?= htmlspecialchars($accountUser->username ?: $accountUser->name) ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Email Address</div>
+                                <div><?= htmlspecialchars($accountUser->email ?: 'Not specified') ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Contact Phone</div>
+                                <div><?= htmlspecialchars($accountUser->phone ?: 'Not specified') ?></div>
+                            </div>
+                            <div>
+                                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Default Delivery Address</div>
+                                <div><?= htmlspecialchars($accountUser->address ?: '') ?><?= !empty($accountUser->city) ? ', ' . htmlspecialchars($accountUser->city) : '' ?></div>
+                            </div>
+                        <?php endif; ?>
+
+                        <div style="padding-top: 16px; border-top: 1px solid var(--border-light); margin-top: 8px;">
+                            <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 2px;">Lifetime Orders Placed</div>
+                            <div style="font-size: 20px; font-weight: 600; color: var(--text-main);"><?= count($accountOrders) ?> Orders</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Orders History Area -->
+                <div>
+                    <h3 style="font-size: 20px; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+                        <i class="ph ph-clock-counter-clockwise"></i> Order History
+                    </h3>
+
+                    <?php if (empty($accountOrders)): ?>
+                        <div style="text-align: center; padding: 60px 24px; background: var(--bg-card); border: 1px solid var(--border-light); border-radius: var(--radius-sm);">
+                            <i class="ph-light ph-shopping-bag" style="font-size: 56px; color: var(--text-muted); margin-bottom: 16px; display: block;"></i>
+                            <h4 style="margin-bottom: 8px;">No past orders found</h4>
+                            <p style="color: var(--text-muted); font-size: 14px; margin-bottom: 24px;">When you place purchase orders, they will appear here with full line item tracking.</p>
+                            <?php if ($userRole === 'wholesaler'): ?>
+                                <a href="index.php?p=quick-order" class="btn btn-primary"><i class="ph ph-lightning"></i> Build Wholesale Order</a>
+                            <?php else: ?>
+                                <a href="index.php?p=shop" class="btn btn-primary">Start Shopping</a>
+                            <?php endif; ?>
+                        </div>
+                    <?php else: ?>
+                        <div style="display: flex; flex-direction: column; gap: 16px;">
+                            <?php foreach ($accountOrders as $order): 
+                                $statusClass = 'status-pending';
+                                $statusLower = strtolower($order->status ?? 'pending');
+                                if (in_array($statusLower, ['approved', 'completed', 'delivered'])) {
+                                    $statusClass = 'status-approved';
+                                } elseif ($statusLower === 'transferred') {
+                                    $statusClass = 'status-transferred';
+                                } elseif (in_array($statusLower, ['cancelled', 'rejected'])) {
+                                    $statusClass = 'status-cancelled';
+                                }
+                                $orderLines = $orderItemsMap[$order->id] ?? [];
+                            ?>
+                                <div style="background: var(--bg-card); border: 1px solid var(--border-light); border-radius: var(--radius-sm); overflow: hidden; box-shadow: var(--shadow-sm);">
+                                    <!-- Order Header Summary -->
+                                    <div style="padding: 20px 24px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; background: var(--bg-card);">
+                                        <div>
+                                            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px;">
+                                                <span style="font-family: var(--font-heading); font-size: 18px; font-weight: 600; color: var(--text-main);">
+                                                    <?= htmlspecialchars($order->order_number) ?>
+                                                </span>
+                                                <span class="status-pill <?= $statusClass ?>"><?= htmlspecialchars($order->status ?? 'Pending') ?></span>
+                                                <span class="badge-cat" style="font-size: 11px; text-transform: uppercase;">
+                                                    <?= htmlspecialchars($order->billing_type ?? 'retail') ?>
+                                                </span>
+                                            </div>
+                                            <div style="font-size: 13px; color: var(--text-muted); display: flex; gap: 16px; flex-wrap: wrap;">
+                                                <span><i class="ph ph-calendar"></i> <?= date('M d, Y', strtotime($order->order_date)) ?></span>
+                                                <span><i class="ph ph-package"></i> <?= count($orderLines) ?: ($order->item_count ?? 0) ?> items</span>
+                                                <?php if (!empty($order->due_date)): ?>
+                                                    <span><i class="ph ph-clock"></i> Due: <?= date('M d, Y', strtotime($order->due_date)) ?></span>
+                                                <?php endif; ?>
+                                            </div>
+                                        </div>
+
+                                        <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+                                            <div style="text-align: right;">
+                                                <div style="font-size: 11px; text-transform: uppercase; color: var(--text-muted); letter-spacing: 0.5px;">Grand Total</div>
+                                                <div style="font-family: var(--font-heading); font-size: 20px; font-weight: 600; color: var(--brand-primary);">
+                                                    Rs. <?= number_format($order->grand_total, 2) ?>
+                                                </div>
+                                            </div>
+
+                                            <div style="display: flex; gap: 8px;">
+                                                <!-- Toggle Line Items Accordion -->
+                                                <button type="button" class="btn btn-outline btn-sm" onclick="toggleOrderLines(<?= $order->id ?>)">
+                                                    <i class="ph ph-list-dashes"></i> Items
+                                                </button>
+
+                                                <!-- 1-Click Reorder Form -->
+                                                <form action="index.php" method="POST" style="margin: 0;">
+                                                    <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
+                                                    <input type="hidden" name="action" value="reorder_order">
+                                                    <input type="hidden" name="order_id" value="<?= $order->id ?>">
+                                                    <button type="submit" class="btn btn-primary btn-sm" title="Add all items from this order into your bag">
+                                                        <i class="ph ph-arrows-clockwise"></i> Reorder
+                                                    </button>
+                                                </form>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Expandable Order Line Items Table -->
+                                    <div id="orderLines_<?= $order->id ?>" class="order-details-pane">
+                                        <div style="font-size: 13px; font-weight: 600; color: var(--text-main); margin-bottom: 12px; display: flex; align-items: center; gap: 6px;">
+                                            <i class="ph ph-receipt"></i> Purchased Line Items Manifest:
+                                        </div>
+
+                                        <?php if (empty($orderLines)): ?>
+                                            <div style="font-size: 13px; color: var(--text-muted); padding: 12px 0;">No line item records stored for this order.</div>
+                                        <?php else: ?>
+                                            <div style="overflow-x: auto;">
+                                                <table class="table" style="font-size: 13px;">
+                                                    <thead>
+                                                        <tr>
+                                                            <th>SKU</th>
+                                                            <th>Product Description</th>
+                                                            <th style="width: 120px;">Unit Price</th>
+                                                            <th style="width: 90px; text-align: center;">Qty</th>
+                                                            <th style="width: 130px; text-align: right;">Line Total</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        <?php foreach ($orderLines as $ln): ?>
+                                                            <tr>
+                                                                <td data-label="SKU" style="font-family: monospace; color: var(--text-muted);">
+                                                                    <?= htmlspecialchars($ln->sku) ?>
+                                                                </td>
+                                                                <td data-label="Product">
+                                                                    <div style="font-weight: 500; color: var(--text-main);">
+                                                                        <?= htmlspecialchars($ln->name) ?>
+                                                                    </div>
+                                                                </td>
+                                                                <td data-label="Price">
+                                                                    Rs. <?= number_format($ln->billing_price, 2) ?>
+                                                                </td>
+                                                                <td data-label="Qty" style="text-align: center; font-weight: 600;">
+                                                                    <?= (int)$ln->qty ?>
+                                                                </td>
+                                                                <td data-label="Total" style="text-align: right; font-weight: 600;">
+                                                                    Rs. <?= number_format($ln->total, 2) ?>
+                                                                </td>
+                                                            </tr>
+                                                        <?php endforeach; ?>
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        <?php endif; ?>
+
+                                        <?php if (!empty($order->notes)): ?>
+                                            <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-light); font-size: 12px; color: var(--text-muted);">
+                                                <strong>Order Notes / Delivery:</strong> <?= htmlspecialchars($order->notes) ?>
+                                            </div>
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <script>
+                function toggleOrderLines(orderId) {
+                    const pane = document.getElementById('orderLines_' + orderId);
+                    if (pane) {
+                        pane.classList.toggle('open');
+                    }
+                }
+            </script>
+
         <?php endif; ?>
 
     </main>
@@ -3095,19 +4422,3 @@ try {
     </script>
 </body>
 </html>
-<?php
-// Handle logout cleanly
-if (isset($_GET['logout'])) {
-    $_SESSION = [];
-    if (ini_get("session.use_cookies")) {
-        $params = session_get_cookie_params();
-        setcookie(session_name(), '', time() - 42000,
-            $params["path"], $params["domain"],
-            $params["secure"], $params["httponly"]
-        );
-    }
-    session_destroy();
-    header('Location: index.php');
-    exit;
-}
-?>

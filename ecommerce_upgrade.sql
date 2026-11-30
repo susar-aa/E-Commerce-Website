@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS sales_order_items (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 5. Ensure company_settings has ecommerce_store_url
+CREATE TABLE IF NOT EXISTS company_settings (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    company_name VARCHAR(150) NULL,
+    ecommerce_store_url VARCHAR(255) NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS ecommerce_store_url VARCHAR(255) NULL DEFAULT '';
 
 -- =========================================================================
@@ -100,3 +105,16 @@ CREATE TABLE IF NOT EXISTS item_pricing_tiers (
     INDEX idx_item_tier_min_qty (item_id, min_qty),
     FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =========================================================================
+-- STAGE 3: B2B QUICK-ORDER MATRIX & BUYER ACCOUNT PORTAL OPTIMIZATIONS
+-- High-Performance Indices for Rapid Order History Querying & SKU Lookups
+-- =========================================================================
+
+-- 8. Optimize order history scoping and item manifest retrieval
+-- Note: MySQL 8.0+ and MariaDB 10.1+ support CREATE INDEX IF NOT EXISTS
+ALTER TABLE sales_orders ADD INDEX IF NOT EXISTS idx_so_customer (customer_id, billing_type, id DESC);
+ALTER TABLE sales_orders ADD INDEX IF NOT EXISTS idx_so_phone (customer_phone);
+ALTER TABLE sales_order_items ADD INDEX IF NOT EXISTS idx_soi_order (sales_order_id);
+ALTER TABLE items ADD INDEX IF NOT EXISTS idx_items_sku (item_code);
+
