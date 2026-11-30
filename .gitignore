@@ -11,3 +11,8 @@ ec_errors.log
 # System files
 .DS_Store
 Thumbs.db
+
+# Test & scratch scripts
+test_*.php
+scratch/
+*.csv

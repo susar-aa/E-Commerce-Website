@@ -84,9 +84,124 @@ try {
         : "<p style='color:#666; font-size:12px;'>Please check back shortly or contact technical support.</p>";
     die("<div style='padding:40px; font-family:sans-serif; text-align:center;'>
             <h2 style='color:#ff3b30;'>E-Commerce Offline</h2>
-            <p>Could not connect to the Curtiss ERP Database. Please verify settings.</p>
+            <p>Could not connect to the Falcon ERP Database. Please verify settings.</p>
             {$errorDisplay}
          </div>");
+}
+
+// Dynamic Company Brand & Settings Resolution
+$companyName = defined('APP_NAME') ? APP_NAME : 'Falcon Stationery';
+$companyEmail = 'falconstationary@gmail.com';
+$companyPhone = '';
+$companyAddress = '';
+
+if (isset($db) && $db) {
+    try {
+        $cSettingStmt = $db->query("SELECT company_name, email, phone, address FROM company_settings ORDER BY id ASC LIMIT 1");
+        $cSetting = $cSettingStmt ? $cSettingStmt->fetch() : null;
+        if ($cSetting) {
+            if (!empty($cSetting->company_name)) $companyName = trim($cSetting->company_name);
+            if (!empty($cSetting->email)) $companyEmail = trim($cSetting->email);
+            if (!empty($cSetting->phone)) $companyPhone = trim($cSetting->phone);
+            if (!empty($cSetting->address)) $companyAddress = trim($cSetting->address);
+        }
+    } catch (Exception $e) {
+        // Table or columns missing - gracefully retain defaults
+    }
+}
+
+// Brevo Transactional Email Notification Service (Safe, Non-Blocking)
+if (!function_exists('sendTransactionalEmail')) {
+    function sendTransactionalEmail($toEmail, $toName, $subject, $htmlContent, $attachments = []) {
+        $apiKey = defined('BREVO_API_KEY') ? trim(BREVO_API_KEY) : '';
+        if (empty($apiKey) || strpos($apiKey, 'YOUR_') !== false) {
+            // Brevo unconfigured - silently bypass without blocking callers
+            return false;
+        }
+
+        if (empty($toEmail) || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+            return false;
+        }
+
+        global $companyName, $companyEmail;
+        $senderName = !empty($companyName) ? $companyName : (defined('APP_NAME') ? APP_NAME : 'Falcon Stationery');
+        $senderEmail = !empty($companyEmail) ? $companyEmail : 'falconstationary@gmail.com';
+
+        $payload = [
+            'sender' => [
+                'name' => $senderName,
+                'email' => $senderEmail
+            ],
+            'to' => [
+                [
+                    'email' => $toEmail,
+                    'name' => !empty($toName) ? $toName : $toEmail
+                ]
+            ],
+            'subject' => $subject,
+            'htmlContent' => $htmlContent
+        ];
+
+        if (!empty($attachments) && is_array($attachments)) {
+            $payload['attachment'] = $attachments;
+        }
+
+        try {
+            $ch = curl_init('https://api.brevo.com/v3/smtp/email');
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+            curl_setopt($ch, CURLOPT_HTTPHEADER, [
+                'accept: application/json',
+                'api-key: ' . $apiKey,
+                'content-type: application/json'
+            ]);
+            // Non-blocking quick timeouts
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlError = curl_error($ch);
+            curl_close($ch);
+
+            if ($httpCode >= 200 && $httpCode < 300) {
+                return true;
+            } else {
+                logEcError("Brevo email notice (HTTP {$httpCode}): {$response} | cURL Error: {$curlError}", [
+                    'recipient' => $toEmail,
+                    'subject' => $subject
+                ]);
+                return false;
+            }
+        } catch (Throwable $e) {
+            logEcError("Brevo dispatch exception: " . $e->getMessage(), ['recipient' => $toEmail]);
+            return false;
+        }
+    }
+}
+
+// Graceful Stock Availability Resolver
+if (!function_exists('getItemAvailableStock')) {
+    function getItemAvailableStock($item) {
+        if (is_array($item)) {
+            if (array_key_exists('quantity_on_hand', $item) && $item['quantity_on_hand'] !== null && $item['quantity_on_hand'] !== '') {
+                return (int)$item['quantity_on_hand'];
+            }
+            if (array_key_exists('qty', $item) && $item['qty'] !== null && $item['qty'] !== '') {
+                return (int)$item['qty'];
+            }
+        } elseif (is_object($item)) {
+            if (isset($item->quantity_on_hand) && $item->quantity_on_hand !== null && $item->quantity_on_hand !== '') {
+                return (int)$item->quantity_on_hand;
+            }
+            if (isset($item->qty) && $item->qty !== null && $item->qty !== '') {
+                return (int)$item->qty;
+            }
+        }
+        return null; // Stock tracking not active or column absent
+    }
 }
 
 // Helper to get ERP Base URL dynamically based on hosting environment or .env
@@ -435,6 +550,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $_SESSION['ec_user_id'] = $db->lastInsertId();
                     $_SESSION['ec_role'] = 'retail';
                     $_SESSION['ec_name'] = $name;
+
+                    // Send transactional welcome email via Brevo (safe & non-blocking)
+                    $welcomeSubject = "Welcome to {$companyName} — Member Account Activated";
+                    $welcomeHtml = "
+                        <div style='font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Display\", Roboto, sans-serif; line-height: 1.6; color: #2D2C2A; max-width: 560px;'>
+                            <h2 style='color: #2C4A3E;'>Welcome to " . htmlspecialchars($companyName) . "!</h2>
+                            <p>Dear " . htmlspecialchars($name) . ",</p>
+                            <p>Your member account has been registered successfully. You can now explore our curated stationery collections, track purchase history, and place orders directly online.</p>
+                            <div style='background: #FAF9F6; padding: 16px; border: 1px solid #E8E6E1; border-radius: 4px; margin: 20px 0;'>
+                                <strong>Account Username:</strong> " . htmlspecialchars($username) . "<br>
+                                <strong>Registered Email:</strong> " . htmlspecialchars($email) . "
+                            </div>
+                            <p>Warm regards,<br>The " . htmlspecialchars($companyName) . " Team</p>
+                        </div>
+                    ";
+                    sendTransactionalEmail($email, $name, $welcomeSubject, $welcomeHtml);
+
                     header('Location: index.php?p=shop');
                     exit;
                 } catch (PDOException $e) {
@@ -484,6 +616,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ]);
                         $message = 'Your wholesaler registration request has been submitted successfully! Our sales team will call you shortly to verify details and activate your wholesale access.';
                         $page = 'request_success';
+
+                        // Dispatch transactional application receipt email via Brevo
+                        $appSubject = "Application Received — {$companyName} Corporate Wholesale";
+                        $appHtml = "
+                            <div style='font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Display\", Roboto, sans-serif; line-height: 1.6; color: #2D2C2A; max-width: 560px;'>
+                                <h2 style='color: #2C4A3E;'>Wholesale Application Received</h2>
+                                <p>Dear " . htmlspecialchars($business_name) . ",</p>
+                                <p>Thank you for submitting your corporate wholesale partnership application for <strong>" . htmlspecialchars($companyName) . "</strong>.</p>
+                                <p>Our B2B accounts team is reviewing your organization's credentials. Once verified, you will be notified and your account will be activated with wholesale pricing tiers and quick-order matrix access.</p>
+                                <div style='background: #FAF9F6; padding: 16px; border: 1px solid #E8E6E1; border-radius: 4px; margin: 20px 0;'>
+                                    <strong>Organization:</strong> " . htmlspecialchars($business_name) . "<br>
+                                    <strong>Contact Person / Tel:</strong> " . htmlspecialchars($contact_number) . "<br>
+                                    <strong>City:</strong> " . htmlspecialchars($city) . "<br>
+                                    <strong>Requested Username:</strong> " . htmlspecialchars($req_username) . "
+                                </div>
+                                <p>Warm regards,<br>The " . htmlspecialchars($companyName) . " Corporate Accounts Team</p>
+                            </div>
+                        ";
+                        sendTransactionalEmail($email_address, $business_name, $appSubject, $appHtml);
+
+                        // Admin Notification Email
+                        $adminSubject = "New B2B Wholesaler Request: {$business_name}";
+                        $adminHtml = "
+                            <p>A new wholesale registration request was received on the storefront:</p>
+                            <p><strong>Business:</strong> " . htmlspecialchars($business_name) . "<br>
+                            <strong>Contact:</strong> " . htmlspecialchars($contact_number) . "<br>
+                            <strong>Email:</strong> " . htmlspecialchars($email_address) . "<br>
+                            <strong>City:</strong> " . htmlspecialchars($city) . "<br>
+                            <strong>Notes:</strong> " . nl2br(htmlspecialchars($notes)) . "</p>
+                            <p>Log in to Curtiss ERP &rarr; E-Commerce &rarr; Wholesale Requests to review and approve.</p>
+                        ";
+                        sendTransactionalEmail($companyEmail, 'Falcon Accounts', $adminSubject, $adminHtml);
                     }
                 } catch (PDOException $e) {
                     $error = 'Failed to submit request: ' . $e->getMessage();
@@ -532,6 +696,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         setFlashError($ruleResult['qty_error']);
                         header('Location: index.php?p=product&id=' . $itemId);
                         exit;
+                    }
+
+                    // Check stock availability if stock tracking column is present
+                    $availStock = getItemAvailableStock($item);
+                    if ($availStock !== null) {
+                        if ($availStock <= 0) {
+                            setFlashError("Sorry, '{$item->name}' is currently out of stock.");
+                            header('Location: index.php?p=product&id=' . $itemId);
+                            exit;
+                        }
+                        if ($targetQty > $availStock) {
+                            setFlashError("Requested quantity for '{$item->name}' ({$targetQty} units) exceeds available warehouse stock ({$availStock} units available).");
+                            header('Location: index.php?p=product&id=' . $itemId);
+                            exit;
+                        }
                     }
 
                     $_SESSION['ec_cart'][$cartKey] = [
@@ -596,6 +775,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         $vPrice = isset($cartItem['retail_price']) ? (float)$cartItem['retail_price'] : null;
                         $vWholesale = isset($cartItem['wholesale_price']) ? (float)$cartItem['wholesale_price'] : null;
+
+                        // Check warehouse stock availability
+                        $availStock = getItemAvailableStock($item);
+                        if ($availStock !== null) {
+                            if ($availStock <= 0) {
+                                unset($_SESSION['ec_cart'][$cartKey]);
+                                $validationErrors[] = "'{$item->name}' is currently out of stock and was removed from your shopping bag.";
+                                $updatedCount++;
+                                continue;
+                            }
+                            if ($newQty > $availStock) {
+                                $validationErrors[] = "Quantity for '{$item->name}' was adjusted to available warehouse stock ({$availStock} units).";
+                                $newQty = $availStock;
+                                if ($userRole === 'wholesaler') {
+                                    $pack = getItemPackQuantity($item, 'wholesaler');
+                                    if ($pack > 1) {
+                                        $newQty = max($pack, (int)(floor($newQty / $pack) * $pack));
+                                    }
+                                }
+                            }
+                        }
 
                         $ruleResult = resolveItemPricingAndRules($db, $item, $newQty, $userRole, $vPrice, $vWholesale);
                         if (!$ruleResult['is_valid_qty']) {
@@ -707,12 +907,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                               VALUES (:oid, :item_id, :sku, :name, :price, :qty, :total)");
 
                     $verifiedSubtotal = 0;
+                    $confirmedOrderLines = [];
+
                     foreach ($_SESSION['ec_cart'] as $cartItem) {
                         $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
                         $stmt->execute([':id' => $cartItem['item_id']]);
                         $item = $stmt->fetch();
                         if (!$item) {
                             throw new Exception("Product '{$cartItem['name']}' is no longer available.");
+                        }
+
+                        // Check warehouse stock availability inside transaction
+                        $availStock = getItemAvailableStock($item);
+                        if ($availStock !== null) {
+                            if ($availStock <= 0) {
+                                throw new Exception("Product '{$cartItem['name']}' is currently out of stock. Please remove it from your shopping bag.");
+                            }
+                            if ((int)$cartItem['qty'] > $availStock) {
+                                throw new Exception("Insufficient stock for '{$cartItem['name']}'. Requested: {$cartItem['qty']}, Available: {$availStock}. Please adjust your quantity.");
+                            }
+                            // Decrement warehouse quantity_on_hand inside transaction
+                            try {
+                                $decStock = $db->prepare("UPDATE items SET quantity_on_hand = GREATEST(0, quantity_on_hand - :qty) WHERE id = :id");
+                                $decStock->execute([':qty' => (int)$cartItem['qty'], ':id' => $cartItem['item_id']]);
+                            } catch (Exception $e) {
+                                // Gracefully ignore if quantity_on_hand column does not allow update
+                            }
                         }
 
                         $vPrice = isset($cartItem['retail_price']) ? (float)$cartItem['retail_price'] : null;
@@ -727,15 +947,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $verifiedLineTotal = $verifiedUnitPrice * (int)$cartItem['qty'];
                         $verifiedSubtotal += $verifiedLineTotal;
 
+                        $lineItemName = $cartItem['name'] . (!empty($cartItem['attribute']) ? ' (' . $cartItem['attribute'] . ')' : '');
+
                         $itemStmt->execute([
                             ':oid' => $orderId,
                             ':item_id' => $cartItem['item_id'],
                             ':sku' => $cartItem['sku'],
-                            ':name' => $cartItem['name'] . (!empty($cartItem['attribute']) ? ' (' . $cartItem['attribute'] . ')' : ''),
+                            ':name' => $lineItemName,
                             ':price' => $verifiedUnitPrice,
                             ':qty' => $cartItem['qty'],
                             ':total' => $verifiedLineTotal
                         ]);
+
+                        $confirmedOrderLines[] = [
+                            'name' => $lineItemName,
+                            'sku' => $cartItem['sku'],
+                            'qty' => (int)$cartItem['qty'],
+                            'price' => $verifiedUnitPrice,
+                            'total' => $verifiedLineTotal
+                        ];
                     }
 
                     // Update sales_orders with verified subtotal and grand total
@@ -748,8 +978,71 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $db->commit();
                     $_SESSION['ec_cart'] = []; // Clear Cart
-                    $message = "Order placed successfully! Your Order Reference is: <strong>{$orderNo}</strong>. Thank you for shopping with Curtiss.";
+                    $message = "Order placed successfully! Your Order Reference is: <strong>{$orderNo}</strong>. Thank you for shopping with " . htmlspecialchars($companyName) . ".";
                     $page = 'order_success';
+
+                    // Dispatch transactional order confirmation email via Brevo (safe & non-blocking)
+                    try {
+                        $buyerEmail = trim($_POST['billing_email'] ?? '');
+                        if (empty($buyerEmail)) {
+                            if ($userRole === 'wholesaler') {
+                                $cEmailStmt = $db->prepare("SELECT email FROM customers WHERE id = :id LIMIT 1");
+                                $cEmailStmt->execute([':id' => $customerId]);
+                                $cEmailRow = $cEmailStmt->fetch();
+                                $buyerEmail = $cEmailRow->email ?? '';
+                            } elseif (!empty($_SESSION['ec_user_id'])) {
+                                $rEmailStmt = $db->prepare("SELECT email FROM ecommerce_retail_customers WHERE id = :id LIMIT 1");
+                                $rEmailStmt->execute([':id' => (int)$_SESSION['ec_user_id']]);
+                                $rEmailRow = $rEmailStmt->fetch();
+                                $buyerEmail = $rEmailRow->email ?? '';
+                            }
+                        }
+
+                        if (!empty($buyerEmail)) {
+                            $orderSubject = "Order Confirmation: {$orderNo} — {$companyName}";
+                            $linesTable = "<table style='width:100%; border-collapse:collapse; font-size:13px; margin:16px 0;'>
+                                <thead>
+                                    <tr style='border-bottom:2px solid #E8E6E1; text-align:left;'>
+                                        <th style='padding:8px;'>Item</th>
+                                        <th style='padding:8px;'>SKU</th>
+                                        <th style='padding:8px; text-align:center;'>Qty</th>
+                                        <th style='padding:8px; text-align:right;'>Price</th>
+                                        <th style='padding:8px; text-align:right;'>Total</th>
+                                    </tr>
+                                </thead>
+                                <tbody>";
+                            foreach ($confirmedOrderLines as $col) {
+                                $linesTable .= "<tr style='border-bottom:1px solid #E8E6E1;'>
+                                    <td style='padding:8px;'>" . htmlspecialchars($col['name']) . "</td>
+                                    <td style='padding:8px; font-family:monospace;'>" . htmlspecialchars($col['sku']) . "</td>
+                                    <td style='padding:8px; text-align:center;'>" . $col['qty'] . "</td>
+                                    <td style='padding:8px; text-align:right;'>Rs. " . number_format($col['price'], 2) . "</td>
+                                    <td style='padding:8px; text-align:right;'>Rs. " . number_format($col['total'], 2) . "</td>
+                                </tr>";
+                            }
+                            $linesTable .= "</tbody></table>";
+
+                            $orderEmailHtml = "
+                                <div style='font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Display\", Roboto, sans-serif; line-height: 1.6; color: #2D2C2A; max-width: 600px;'>
+                                    <h2 style='color: #2C4A3E;'>Thank You for Your Order!</h2>
+                                    <p>Dear " . htmlspecialchars($customerName) . ",</p>
+                                    <p>Your order reference <strong>{$orderNo}</strong> has been received and is being prepared by our fulfillment team.</p>
+                                    {$linesTable}
+                                    <div style='display:flex; justify-content:space-between; font-size:16px; font-weight:600; padding:12px 0; border-top:2px solid #2D2C2A;'>
+                                        <span>Grand Total:</span>
+                                        <span>Rs. " . number_format($verifiedSubtotal, 2) . "</span>
+                                    </div>
+                                    <div style='background:#FAF9F6; padding:14px; border:1px solid #E8E6E1; border-radius:4px; margin:20px 0; font-size:13px;'>
+                                        <strong>Delivery Address:</strong><br>" . nl2br(htmlspecialchars($_POST['shipping_address'] ?? 'Not specified')) . "
+                                    </div>
+                                    <p>Warm regards,<br>The " . htmlspecialchars($companyName) . " Team</p>
+                                </div>
+                            ";
+                            sendTransactionalEmail($buyerEmail, $customerName, $orderSubject, $orderEmailHtml);
+                        }
+                    } catch (Throwable $e) {
+                        logEcError("Order confirmation email notice: " . $e->getMessage());
+                    }
                 } catch (Exception $e) {
                     $db->rollBack();
                     logEcError("Order placement failed: " . $e->getMessage(), ['cart' => $_SESSION['ec_cart'] ?? []]);
@@ -825,6 +1118,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$ruleResult['is_valid_qty']) {
                     $rowErrors[] = "Row #{$lineNum} ('{$sku}'): " . $ruleResult['qty_error'];
                     continue;
+                }
+
+                // Check warehouse stock availability
+                $availStock = getItemAvailableStock($item);
+                if ($availStock !== null) {
+                    if ($availStock <= 0) {
+                        $rowErrors[] = "Row #{$lineNum} ('{$sku}'): '{$item->name}' is currently out of stock.";
+                        continue;
+                    }
+                    if ($targetQty > $availStock) {
+                        $rowErrors[] = "Row #{$lineNum} ('{$sku}'): Requested quantity ({$targetQty}) exceeds available warehouse stock ({$availStock} available).";
+                        continue;
+                    }
                 }
 
                 $retailPrice = getItemRetailPrice($item);
@@ -974,6 +1280,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$ruleResult['is_valid_qty']) {
                     $csvErrors[] = "CSV Line #{$lineNum} ('{$rawSku}'): " . $ruleResult['qty_error'];
                     continue;
+                }
+
+                // Check warehouse stock availability
+                $availStock = getItemAvailableStock($item);
+                if ($availStock !== null) {
+                    if ($availStock <= 0) {
+                        $csvErrors[] = "CSV Line #{$lineNum} ('{$rawSku}'): '{$item->name}' is currently out of stock.";
+                        continue;
+                    }
+                    if ($targetQty > $availStock) {
+                        $csvErrors[] = "CSV Line #{$lineNum} ('{$rawSku}'): Requested quantity ({$targetQty}) exceeds available warehouse stock ({$availStock} available).";
+                        continue;
+                    }
                 }
 
                 $retailPrice = getItemRetailPrice($item);
@@ -1127,6 +1446,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Check if unit price changed since previous order
                 if (abs((float)$rule['unit_price'] - (float)$line->billing_price) > 0.01) {
                     $reorderNotices[] = "'{$liveItem->name}' unit price updated: Rs. " . number_format($rule['unit_price'], 2) . " (previous: Rs. " . number_format($line->billing_price, 2) . ").";
+                }
+
+                // Check stock availability
+                $availStock = getItemAvailableStock($liveItem);
+                if ($availStock !== null) {
+                    if ($availStock <= 0) {
+                        $reorderNotices[] = "'{$liveItem->name}' is currently out of stock and was skipped.";
+                        continue;
+                    }
+                    if ($targetQty > $availStock) {
+                        $adjustedStock = $availStock;
+                        if ($userRole === 'wholesaler') {
+                            $pack = getItemPackQuantity($liveItem, 'wholesaler');
+                            if ($pack > 1) {
+                                $adjustedStock = (int)(floor($adjustedStock / $pack) * $pack);
+                            }
+                        }
+                        if ($adjustedStock < $rule['moq']) {
+                            $reorderNotices[] = "'{$liveItem->name}' available stock ({$availStock}) is below minimum required MOQ ({$rule['moq']}) and was skipped.";
+                            continue;
+                        }
+                        $reorderNotices[] = "Quantity for '{$liveItem->name}' was adjusted from {$targetQty} to {$adjustedStock} to match available stock.";
+                        $targetQty = $adjustedStock;
+                        $rule = resolveItemPricingAndRules($db, $liveItem, $targetQty, $userRole);
+                    }
                 }
 
                 $retailPrice = getItemRetailPrice($liveItem);
@@ -1317,7 +1661,7 @@ if ($page === 'account') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
-    <title>Curtiss Stationery - Premium E-Commerce</title>
+    <title><?= htmlspecialchars($companyName) ?> - Wholesale &amp; Retail Stationery</title>
     <!-- Elegant Fonts: Lora (Serif) for headings, Inter (Sans) for body -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -2542,7 +2886,7 @@ if ($page === 'account') {
             <!-- Brand Logo -->
             <a href="index.php" class="brand-logo">
                 <i class="ph-light ph-feather"></i>
-                Lumière
+                <?= htmlspecialchars($companyName) ?>
             </a>
             
             <!-- Desktop Links -->
@@ -2592,7 +2936,7 @@ if ($page === 'account') {
     <div class="drawer" id="mobileDrawer">
         <div class="drawer-header">
             <a href="index.php" class="brand-logo" style="font-size: 20px;">
-                <i class="ph-light ph-feather"></i> Lumière
+                <i class="ph-light ph-feather"></i> <?= htmlspecialchars($companyName) ?>
             </a>
             <button class="icon-btn" onclick="toggleMenu()" aria-label="Close Menu">
                 <i class="ph ph-x"></i>
@@ -2857,7 +3201,7 @@ if ($page === 'account') {
                                         <?php endif; ?>
                                     </div>
 
-                                    <div class="product-brand"><?= htmlspecialchars($prod->brand ?? 'Lumière Premium') ?></div>
+                                    <div class="product-brand"><?= htmlspecialchars($prod->brand ?? ($companyName . ' Premium')) ?></div>
                                     <h3 class="product-title"><?= htmlspecialchars($prod->name) ?></h3>
                                     
                                     <div class="product-footer">
@@ -2869,8 +3213,12 @@ if ($page === 'account') {
                                                 <span>Rs. <?= number_format($retailPrice, 2) ?></span>
                                             <?php endif; ?>
                                         </div>
-                                        <div class="stock-indicator <?= $qtyOnStock > 0 ? 'in-stock' : 'out-stock' ?>">
-                                            <?= $qtyOnStock > 0 ? 'Available' : 'Sold Out' ?>
+                                        <?php 
+                                        $pStock = getItemAvailableStock($prod);
+                                        $pStockAvail = ($pStock === null || $pStock > 0);
+                                        ?>
+                                        <div class="stock-indicator <?= $pStockAvail ? 'in-stock' : 'out-stock' ?>">
+                                            <?= $pStockAvail ? ($pStock !== null ? "In Stock ({$pStock})" : 'Available') : 'Out of Stock' ?>
                                         </div>
                                     </div>
                                 </a>
@@ -3089,7 +3437,7 @@ if ($page === 'account') {
                 <!-- Info Right -->
                 <div class="detail-info">
                     <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap;">
-                        <span class="detail-brand"><?= htmlspecialchars($product->brand ?? 'Lumière Exclusive') ?></span>
+                        <span class="detail-brand"><?= htmlspecialchars($product->brand ?? ($companyName . ' Collection')) ?></span>
                         <?php if (!empty($product->category_name)): ?>
                             &bull; <span class="badge-cat"><?= htmlspecialchars($product->category_name) ?></span>
                         <?php endif; ?>
@@ -3226,6 +3574,10 @@ if ($page === 'account') {
                                 <label class="form-label" for="qtyInput">
                                     Quantity <?= ($userRole === 'wholesaler' && $packQty > 1) ? "<small style='font-size:10px; color:var(--text-muted);'>(x{$packQty})</small>" : "" ?>
                                 </label>
+                                <?php 
+                                $detailStock = getItemAvailableStock($product);
+                                $isDetailOutOfStock = ($detailStock !== null && $detailStock <= 0);
+                                ?>
                                 <input type="number" 
                                        name="qty" 
                                        id="qtyInput" 
@@ -3233,7 +3585,7 @@ if ($page === 'account') {
                                        value="<?= $minQty ?>" 
                                        min="<?= $minQty ?>" 
                                        step="<?= $stepQty ?>" 
-                                       max="<?= max($minQty, $initialStock) ?>" 
+                                       <?= ($detailStock !== null) ? 'max="' . max($minQty, $detailStock) . '"' : '' ?> 
                                        style="text-align: center;" 
                                        oninput="onQuantityChanged(this.value)">
                                 <?php if ($userRole === 'wholesaler'): ?>
@@ -3242,8 +3594,8 @@ if ($page === 'account') {
                                     </div>
                                 <?php endif; ?>
                             </div>
-                            <button type="submit" id="addBagBtn" class="btn btn-primary" style="flex-grow: 1; height: 50px;" <?= ($initialStock <= 0) ? 'disabled' : '' ?>>
-                                <?= ($initialStock > 0) ? 'Add to Bag <i class="ph ph-shopping-bag"></i>' : 'Out of Stock <i class="ph ph-x-circle"></i>' ?>
+                            <button type="submit" id="addBagBtn" class="btn btn-primary" style="flex-grow: 1; height: 50px;" <?= $isDetailOutOfStock ? 'disabled' : '' ?>>
+                                <?= !$isDetailOutOfStock ? 'Add to Bag <i class="ph ph-shopping-bag"></i>' : 'Out of Stock <i class="ph ph-x-circle"></i>' ?>
                             </button>
                         </div>
                     </form>
@@ -3406,7 +3758,7 @@ if ($page === 'account') {
                     <button type="submit" class="btn btn-primary" style="width:100%; padding: 14px;">Sign In</button>
                 </form>
                 <div class="auth-footer">
-                    <p>New to Lumière? <a href="index.php?p=register-retail">Create an Account</a></p>
+                    <p>New to <?= htmlspecialchars($companyName) ?>? <a href="index.php?p=register-retail">Create an Account</a></p>
                     <p style="margin-top: 12px;">Interested in Corporate Gifting? <a href="index.php?p=wholesaler-request">Apply Here</a></p>
                 </div>
             </div>
@@ -3707,12 +4059,16 @@ if ($page === 'account') {
                             <div class="form-row">
                                 <div class="form-group">
                                     <label class="form-label">Recipient Full Name *</label>
-                                    <input type="text" name="billing_name" class="form-control" required>
+                                    <input type="text" name="billing_name" class="form-control" value="<?= htmlspecialchars($userName) ?>" required>
                                 </div>
                                 <div class="form-group">
                                     <label class="form-label">Contact Number *</label>
                                     <input type="text" name="billing_phone" class="form-control" required>
                                 </div>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">Email Address (for order confirmation receipt) *</label>
+                                <input type="email" name="billing_email" class="form-control" placeholder="name@example.com" required>
                             </div>
                         <?php endif; ?>
 
@@ -4168,7 +4524,7 @@ if ($page === 'account') {
                                 <?php if ($userRole === 'wholesaler'): ?>
                                     <span class="role-badge" style="font-size: 11px;"><i class="ph ph-shield-check"></i> Corporate Wholesale Partner</span>
                                 <?php else: ?>
-                                    <span class="role-badge" style="font-size: 11px;"><i class="ph ph-user"></i> Lumière Retail Member</span>
+                                    <span class="role-badge" style="font-size: 11px;"><i class="ph ph-user"></i> <?= htmlspecialchars($companyName) ?> Retail Member</span>
                                 <?php endif; ?>
                             </div>
                         </div>
@@ -4380,9 +4736,9 @@ if ($page === 'account') {
     <footer>
         <div class="container">
             <div style="font-family: var(--font-heading); font-size: 20px; color: var(--text-main); margin-bottom: 16px;">
-                <i class="ph-light ph-feather" style="color: var(--brand-accent);"></i> Lumière
+                <i class="ph-light ph-feather" style="color: var(--brand-accent);"></i> <?= htmlspecialchars($companyName) ?>
             </div>
-            <p>&copy; <?= date('Y') ?> Lumière Stationery Collection. All rights reserved.</p>
+            <p>&copy; <?= date('Y') ?> <?= htmlspecialchars($companyName) ?>. All rights reserved.</p>
         </div>
     </footer>
 
