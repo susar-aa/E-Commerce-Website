@@ -1,0 +1,13 @@
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+
+# Application logs
+*.log
+storage/logs/*.log
+ec_errors.log
+
+# System files
+.DS_Store
+Thumbs.db

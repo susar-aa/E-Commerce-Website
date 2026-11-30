@@ -1,9 +1,29 @@
 <?php
-session_start();
+// Secure Session Initialization
+if (session_status() === PHP_SESSION_NONE) {
+    $isHttps = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on') ||
+               (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+    
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path' => '/',
+        'domain' => '',
+        'secure' => $isHttps,
+        'httponly' => true,
+        'samesite' => 'Lax'
+    ]);
+    session_start();
+}
 
-// Error Logging Utility
+// Load Environment & Database Configuration
+require_once __DIR__ . '/config/database.php';
+
+// Protected Error Logging Utility
 function logEcError($message, $context = []) {
-    $logDir = __DIR__;
+    $logDir = __DIR__ . '/storage/logs';
+    if (!is_dir($logDir)) {
+        @mkdir($logDir, 0755, true);
+    }
     $logFile = $logDir . '/ec_errors.log';
     $timestamp = date('Y-m-d H:i:s');
     $contextStr = !empty($context) ? ' | Context: ' . json_encode($context) : '';
@@ -20,11 +40,30 @@ function logEcError($message, $context = []) {
     }
 }
 
-// Database Configuration
-define('DB_HOST', 'localhost');
-define('DB_USER', 'curtiss_erp');
-define('DB_PASS', 'Susara@200611003614');
-define('DB_NAME', 'curtiss_erp');
+// CSRF Protection Helpers
+function csrf_token() {
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function verify_csrf() {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $token = $_POST['_csrf'] ?? $_POST['csrf_token'] ?? '';
+        if (empty($token) && isset($_SERVER['HTTP_X_CSRF_TOKEN'])) {
+            $token = $_SERVER['HTTP_X_CSRF_TOKEN'];
+        }
+        if (empty($token) || empty($_SESSION['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $token)) {
+            logEcError("CSRF Token Validation Failed", [
+                'uri' => $_SERVER['REQUEST_URI'] ?? '',
+                'ip' => $_SERVER['REMOTE_ADDR'] ?? ''
+            ]);
+            return false;
+        }
+    }
+    return true;
+}
 
 // Connect to Database
 try {
@@ -32,88 +71,23 @@ try {
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_OBJ
     ]);
-
-    // Self-healing database schema migrations
-    try {
-        // Ensure customers table has username and password columns
-        $stmt = $db->query("SHOW COLUMNS FROM customers LIKE 'username'");
-        if (!$stmt->fetch()) {
-            $db->exec("ALTER TABLE customers ADD COLUMN username VARCHAR(100) UNIQUE NULL AFTER email");
-        }
-        $stmt = $db->query("SHOW COLUMNS FROM customers LIKE 'password'");
-        if (!$stmt->fetch()) {
-            $db->exec("ALTER TABLE customers ADD COLUMN password VARCHAR(255) NULL AFTER username");
-        }
-
-        // Ensure wholesaler_requests table exists
-        $db->exec("CREATE TABLE IF NOT EXISTS wholesaler_requests (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            business_name VARCHAR(150) NOT NULL,
-            address TEXT NOT NULL,
-            contact_number VARCHAR(50) NOT NULL,
-            city VARCHAR(100) NOT NULL,
-            email_address VARCHAR(150) NOT NULL UNIQUE,
-            username VARCHAR(100) NOT NULL,
-            password VARCHAR(255) NOT NULL,
-            notes TEXT NULL,
-            status ENUM('pending', 'approved', 'declined') DEFAULT 'pending',
-            linked_customer_id INT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (linked_customer_id) REFERENCES customers(id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-        // Double check if username column exists in wholesaler_requests
-        $stmt = $db->query("SHOW COLUMNS FROM wholesaler_requests LIKE 'username'");
-        if (!$stmt->fetch()) {
-            $db->exec("ALTER TABLE wholesaler_requests ADD COLUMN username VARCHAR(100) NOT NULL AFTER email_address");
-        }
-        $stmt = $db->query("SHOW COLUMNS FROM wholesaler_requests LIKE 'password'");
-        if (!$stmt->fetch()) {
-            $db->exec("ALTER TABLE wholesaler_requests ADD COLUMN password VARCHAR(255) NOT NULL AFTER username");
-        }
-
-        // Ensure ecommerce_retail_customers table exists
-        $db->exec("CREATE TABLE IF NOT EXISTS ecommerce_retail_customers (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            name VARCHAR(100) NOT NULL,
-            email VARCHAR(150) NOT NULL UNIQUE,
-            username VARCHAR(100) UNIQUE NULL,
-            password VARCHAR(255) NOT NULL,
-            phone VARCHAR(50) NULL,
-            address TEXT NULL,
-            city VARCHAR(100) NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-        // Double check if username column exists in ecommerce_retail_customers
-        $stmt = $db->query("SHOW COLUMNS FROM ecommerce_retail_customers LIKE 'username'");
-        if (!$stmt->fetch()) {
-            $db->exec("ALTER TABLE ecommerce_retail_customers ADD COLUMN username VARCHAR(100) UNIQUE NULL AFTER email");
-        }
-
-        // Ensure company_settings has ecommerce_store_url
-        $stmt = $db->query("SHOW TABLES LIKE 'company_settings'");
-        if ($stmt->fetch()) {
-            $stmtCol = $db->query("SHOW COLUMNS FROM company_settings LIKE 'ecommerce_store_url'");
-            if (!$stmtCol->fetch()) {
-                $db->exec("ALTER TABLE company_settings ADD COLUMN ecommerce_store_url VARCHAR(255) NULL DEFAULT ''");
-            }
-        }
-    } catch (Exception $schemaEx) {
-        logEcError("Schema self-healing warning: " . $schemaEx->getMessage());
-    }
-
 } catch (PDOException $e) {
     logEcError("Fatal Database Connection Error: " . $e->getMessage());
+    $errorDisplay = (defined('APP_ENV') && APP_ENV === 'development') 
+        ? "<p style='color:#666; font-size:12px;'>Error: " . htmlspecialchars($e->getMessage()) . "</p>" 
+        : "<p style='color:#666; font-size:12px;'>Please check back shortly or contact technical support.</p>";
     die("<div style='padding:40px; font-family:sans-serif; text-align:center;'>
             <h2 style='color:#ff3b30;'>E-Commerce Offline</h2>
             <p>Could not connect to the Curtiss ERP Database. Please verify settings.</p>
-            <p style='color:#666; font-size:12px;'>Error: {$e->getMessage()}</p>
+            {$errorDisplay}
          </div>");
 }
 
-// Helper to get ERP Base URL dynamically based on hosting environment
+// Helper to get ERP Base URL dynamically based on hosting environment or .env
 function getErpBaseUrl() {
+    if (defined('ERP_BASE_URL') && !empty(ERP_BASE_URL)) {
+        return rtrim(ERP_BASE_URL, '/') . '/';
+    }
     $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
     if (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false) {
         return 'http://localhost/Curtiss-ERP/';
@@ -165,302 +139,311 @@ $message = '';
 $error = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $action = $_POST['action'] ?? '';
+    if (!verify_csrf()) {
+        $error = 'Security validation failed (CSRF session expired or token mismatch). Please refresh the page and try again.';
+    } else {
+        $action = $_POST['action'] ?? '';
 
-    // 1. LOGIN
-    if ($action === 'login') {
-        $loginInput = trim($_POST['username_or_email'] ?? '');
-        $password = $_POST['password'] ?? '';
+        // 1. LOGIN
+        if ($action === 'login') {
+            $loginInput = trim($_POST['username_or_email'] ?? '');
+            $password = $_POST['password'] ?? '';
 
-        if (empty($loginInput) || empty($password)) {
-            $error = 'Both login ID and password are required.';
-        } else {
-            // Check wholesaler accounts in customers table
-            $stmt = $db->prepare("SELECT * FROM customers WHERE username = :login OR email = :login LIMIT 1");
-            $stmt->execute([':login' => $loginInput]);
-            $wholesaler = $stmt->fetch();
+            if (empty($loginInput) || empty($password)) {
+                $error = 'Both login ID and password are required.';
+            } else {
+                // Check wholesaler accounts in customers table
+                $stmt = $db->prepare("SELECT * FROM customers WHERE username = :login OR email = :login LIMIT 1");
+                $stmt->execute([':login' => $loginInput]);
+                $wholesaler = $stmt->fetch();
 
-            if ($wholesaler && !empty($wholesaler->password) && password_verify($password, $wholesaler->password)) {
-                $_SESSION['ec_user_id'] = $wholesaler->id;
-                $_SESSION['ec_role'] = 'wholesaler';
-                $_SESSION['ec_name'] = $wholesaler->name;
-                $_SESSION['ec_customer_id'] = $wholesaler->id;
-                header('Location: index.php?p=shop');
-                exit;
-            }
-
-            // Check retail customer table
-            $stmt = $db->prepare("SELECT * FROM ecommerce_retail_customers WHERE username = :login OR email = :login LIMIT 1");
-            $stmt->execute([':login' => $loginInput]);
-            $retail = $stmt->fetch();
-
-            if ($retail && password_verify($password, $retail->password)) {
-                $_SESSION['ec_user_id'] = $retail->id;
-                $_SESSION['ec_role'] = 'retail';
-                $_SESSION['ec_name'] = $retail->name;
-                header('Location: index.php?p=shop');
-                exit;
-            }
-
-            $error = 'Invalid credentials. Please try again.';
-        }
-    }
-
-    // 2. REGISTER RETAIL
-    if ($action === 'register_retail') {
-        $name = trim($_POST['name'] ?? '');
-        $email = trim($_POST['email'] ?? '');
-        $username = trim($_POST['username'] ?? '');
-        $password = $_POST['password'] ?? '';
-        $phone = trim($_POST['phone'] ?? '');
-        $city = trim($_POST['city'] ?? '');
-        $address = trim($_POST['address'] ?? '');
-
-        if (empty($name) || empty($email) || empty($username) || empty($password)) {
-            $error = 'All primary fields (Name, Email, Username, Password) are required.';
-        } else {
-            try {
-                $hashed = password_hash($password, PASSWORD_BCRYPT);
-                $stmt = $db->prepare("INSERT INTO ecommerce_retail_customers (name, email, username, password, phone, address, city) 
-                                      VALUES (:name, :email, :username, :pass, :phone, :address, :city)");
-                $stmt->execute([
-                    ':name' => $name,
-                    ':email' => $email,
-                    ':username' => $username,
-                    ':pass' => $hashed,
-                    ':phone' => $phone,
-                    ':address' => $address,
-                    ':city' => $city
-                ]);
-                
-                $_SESSION['ec_user_id'] = $db->lastInsertId();
-                $_SESSION['ec_role'] = 'retail';
-                $_SESSION['ec_name'] = $name;
-                header('Location: index.php?p=shop');
-                exit;
-            } catch (PDOException $e) {
-                if ($e->getCode() == 23000) {
-                    $error = 'Email or Username already in use.';
-                } else {
-                    $error = 'Registration failed: ' . $e->getMessage();
+                if ($wholesaler && !empty($wholesaler->password) && password_verify($password, $wholesaler->password)) {
+                    session_regenerate_id(true);
+                    $_SESSION['ec_user_id'] = $wholesaler->id;
+                    $_SESSION['ec_role'] = 'wholesaler';
+                    $_SESSION['ec_name'] = $wholesaler->name;
+                    $_SESSION['ec_customer_id'] = $wholesaler->id;
+                    header('Location: index.php?p=shop');
+                    exit;
                 }
+
+                // Check retail customer table
+                $stmt = $db->prepare("SELECT * FROM ecommerce_retail_customers WHERE username = :login OR email = :login LIMIT 1");
+                $stmt->execute([':login' => $loginInput]);
+                $retail = $stmt->fetch();
+
+                if ($retail && password_verify($password, $retail->password)) {
+                    session_regenerate_id(true);
+                    $_SESSION['ec_user_id'] = $retail->id;
+                    $_SESSION['ec_role'] = 'retail';
+                    $_SESSION['ec_name'] = $retail->name;
+                    header('Location: index.php?p=shop');
+                    exit;
+                }
+
+                $error = 'Invalid credentials. Please try again.';
             }
         }
-    }
 
-    // 3. WHOLESALER REQUEST
-    if ($action === 'submit_wholesaler_request') {
-        $business_name = trim($_POST['business_name'] ?? '');
-        $address = trim($_POST['address'] ?? '');
-        $contact_number = trim($_POST['contact_number'] ?? '');
-        $city = trim($_POST['city'] ?? '');
-        $email_address = trim($_POST['email_address'] ?? '');
-        $req_username = trim($_POST['username'] ?? '');
-        $req_password = $_POST['password'] ?? '';
-        $notes = trim($_POST['notes'] ?? '');
+        // 2. REGISTER RETAIL
+        if ($action === 'register_retail') {
+            $name = trim($_POST['name'] ?? '');
+            $email = trim($_POST['email'] ?? '');
+            $username = trim($_POST['username'] ?? '');
+            $password = $_POST['password'] ?? '';
+            $phone = trim($_POST['phone'] ?? '');
+            $city = trim($_POST['city'] ?? '');
+            $address = trim($_POST['address'] ?? '');
 
-        if (empty($business_name) || empty($email_address) || empty($req_username) || empty($req_password)) {
-            $error = 'Business Name, Email Address, Username, and Password are required.';
-        } else {
-            try {
-                // Check if email already registered as wholesaler
-                $check = $db->prepare("SELECT id FROM wholesaler_requests WHERE email_address = :email");
-                $check->execute([':email' => $email_address]);
-                if ($check->fetch()) {
-                    $error = 'A wholesaler registration request with this email already exists.';
-                } else {
-                    $stmt = $db->prepare("INSERT INTO wholesaler_requests (business_name, address, contact_number, city, email_address, username, password, notes, status) 
-                                          VALUES (:bname, :address, :phone, :city, :email, :username, :pass, :notes, 'pending')");
+            if (empty($name) || empty($email) || empty($username) || empty($password)) {
+                $error = 'All primary fields (Name, Email, Username, Password) are required.';
+            } else {
+                try {
+                    $hashed = password_hash($password, PASSWORD_BCRYPT);
+                    $stmt = $db->prepare("INSERT INTO ecommerce_retail_customers (name, email, username, password, phone, address, city) 
+                                          VALUES (:name, :email, :username, :pass, :phone, :address, :city)");
                     $stmt->execute([
-                        ':bname' => $business_name,
+                        ':name' => $name,
+                        ':email' => $email,
+                        ':username' => $username,
+                        ':pass' => $hashed,
+                        ':phone' => $phone,
                         ':address' => $address,
-                        ':phone' => $contact_number,
-                        ':city' => $city,
-                        ':email' => $email_address,
-                        ':username' => $req_username,
-                        ':pass' => $req_password, // Admin will verify and hash on approval
-                        ':notes' => $notes
+                        ':city' => $city
                     ]);
-                    $message = 'Your wholesaler registration request has been submitted successfully! Our sales team will call you shortly to verify details and activate your wholesale access.';
-                    $page = 'request_success';
+                    
+                    session_regenerate_id(true);
+                    $_SESSION['ec_user_id'] = $db->lastInsertId();
+                    $_SESSION['ec_role'] = 'retail';
+                    $_SESSION['ec_name'] = $name;
+                    header('Location: index.php?p=shop');
+                    exit;
+                } catch (PDOException $e) {
+                    if ($e->getCode() == 23000) {
+                        $error = 'Email or Username already in use.';
+                    } else {
+                        $error = 'Registration failed: ' . $e->getMessage();
+                    }
                 }
-            } catch (PDOException $e) {
-                $error = 'Failed to submit request: ' . $e->getMessage();
             }
         }
-    }
 
-    // 4. ADD TO CART
-    if ($action === 'add_to_cart') {
-        try {
-            $itemId = intval($_POST['item_id'] ?? 0);
-            $qty = intval($_POST['qty'] ?? 1);
-            
-            // Variation options
-            $sku = trim($_POST['variation_sku'] ?? '');
-            $varPrice = $_POST['variation_price'] ?? null;
-            $varWholesalePrice = $_POST['variation_wholesale_price'] ?? null;
-            $varAttr = trim($_POST['variation_attribute'] ?? '');
+        // 3. WHOLESALER REQUEST
+        if ($action === 'submit_wholesaler_request') {
+            $business_name = trim($_POST['business_name'] ?? '');
+            $address = trim($_POST['address'] ?? '');
+            $contact_number = trim($_POST['contact_number'] ?? '');
+            $city = trim($_POST['city'] ?? '');
+            $email_address = trim($_POST['email_address'] ?? '');
+            $req_username = trim($_POST['username'] ?? '');
+            $req_password = $_POST['password'] ?? '';
+            $notes = trim($_POST['notes'] ?? '');
 
-            $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
-            $stmt->execute([':id' => $itemId]);
-            $item = $stmt->fetch();
-
-            if ($item) {
-                $retailPrice = getItemRetailPrice($item);
-                $wholesalePrice = getItemWholesalePrice($item);
-                $price = getItemPrice($item, $userRole);
-                
-                // If variation was selected, override price and SKU
-                if (!empty($sku)) {
-                    $vPrice = floatval($varPrice > 0 ? $varPrice : $retailPrice);
-                    $vWholesale = floatval($varWholesalePrice > 0 ? $varWholesalePrice : $wholesalePrice);
-                    $price = ($userRole === 'wholesaler' && $vWholesale > 0) ? $vWholesale : $vPrice;
-                    $retailPrice = $vPrice;
-                    $wholesalePrice = $vWholesale;
-                } else {
-                    $sku = $item->item_code ?? ('SKU-' . $item->id);
+            if (empty($business_name) || empty($email_address) || empty($req_username) || empty($req_password)) {
+                $error = 'Business Name, Email Address, Username, and Password are required.';
+            } else {
+                try {
+                    // Check if email already registered as wholesaler
+                    $check = $db->prepare("SELECT id FROM wholesaler_requests WHERE email_address = :email");
+                    $check->execute([':email' => $email_address]);
+                    if ($check->fetch()) {
+                        $error = 'A wholesaler registration request with this email already exists.';
+                    } else {
+                        // Immediately hash applicant password with bcrypt before storage
+                        $hashedPassword = password_hash($req_password, PASSWORD_BCRYPT);
+                        $stmt = $db->prepare("INSERT INTO wholesaler_requests (business_name, address, contact_number, city, email_address, username, password, notes, status) 
+                                              VALUES (:bname, :address, :phone, :city, :email, :username, :pass, :notes, 'pending')");
+                        $stmt->execute([
+                            ':bname' => $business_name,
+                            ':address' => $address,
+                            ':phone' => $contact_number,
+                            ':city' => $city,
+                            ':email' => $email_address,
+                            ':username' => $req_username,
+                            ':pass' => $hashedPassword,
+                            ':notes' => $notes
+                        ]);
+                        $message = 'Your wholesaler registration request has been submitted successfully! Our sales team will call you shortly to verify details and activate your wholesale access.';
+                        $page = 'request_success';
+                    }
+                } catch (PDOException $e) {
+                    $error = 'Failed to submit request: ' . $e->getMessage();
                 }
+            }
+        }
 
-                $cartKey = $itemId . '_' . md5($sku . '_' . $varAttr);
+        // 4. ADD TO CART
+        if ($action === 'add_to_cart') {
+            try {
+                $itemId = intval($_POST['item_id'] ?? 0);
+                $qty = intval($_POST['qty'] ?? 1);
+                
+                // Variation options
+                $sku = trim($_POST['variation_sku'] ?? '');
+                $varPrice = $_POST['variation_price'] ?? null;
+                $varWholesalePrice = $_POST['variation_wholesale_price'] ?? null;
+                $varAttr = trim($_POST['variation_attribute'] ?? '');
 
-                if (isset($_SESSION['ec_cart'][$cartKey])) {
-                    $_SESSION['ec_cart'][$cartKey]['qty'] += $qty;
+                $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                $stmt->execute([':id' => $itemId]);
+                $item = $stmt->fetch();
+
+                if ($item) {
+                    $retailPrice = getItemRetailPrice($item);
+                    $wholesalePrice = getItemWholesalePrice($item);
+                    $price = getItemPrice($item, $userRole);
+                    
+                    // If variation was selected, override price and SKU
+                    if (!empty($sku)) {
+                        $vPrice = floatval($varPrice > 0 ? $varPrice : $retailPrice);
+                        $vWholesale = floatval($varWholesalePrice > 0 ? $varWholesalePrice : $wholesalePrice);
+                        $price = ($userRole === 'wholesaler' && $vWholesale > 0) ? $vWholesale : $vPrice;
+                        $retailPrice = $vPrice;
+                        $wholesalePrice = $vWholesale;
+                    } else {
+                        $sku = $item->item_code ?? ('SKU-' . $item->id);
+                    }
+
+                    $cartKey = $itemId . '_' . md5($sku . '_' . $varAttr);
+
+                    if (isset($_SESSION['ec_cart'][$cartKey])) {
+                        $_SESSION['ec_cart'][$cartKey]['qty'] += $qty;
+                    } else {
+                        $_SESSION['ec_cart'][$cartKey] = [
+                            'item_id' => $item->id,
+                            'name' => $item->name,
+                            'sku' => $sku,
+                            'attribute' => $varAttr,
+                            'price' => $price,
+                            'retail_price' => $retailPrice,
+                            'wholesale_price' => $wholesalePrice,
+                            'qty' => $qty,
+                            'image_path' => $item->image_path
+                        ];
+                    }
+                    header('Location: index.php?p=cart');
+                    exit;
                 } else {
-                    $_SESSION['ec_cart'][$cartKey] = [
-                        'item_id' => $item->id,
-                        'name' => $item->name,
-                        'sku' => $sku,
-                        'attribute' => $varAttr,
-                        'price' => $price,
-                        'retail_price' => $retailPrice,
-                        'wholesale_price' => $wholesalePrice,
-                        'qty' => $qty,
-                        'image_path' => $item->image_path
-                    ];
+                    $error = 'The requested product could not be found.';
+                }
+            } catch (Exception $e) {
+                logEcError("Failed to add item to cart: " . $e->getMessage(), ['item_id' => $_POST['item_id'] ?? 0]);
+                $error = 'An unexpected error occurred while adding item to cart.';
+            }
+        }
+
+        // 5. UPDATE CART
+        if ($action === 'update_cart') {
+            try {
+                foreach ($_POST['qty'] as $cartKey => $newQty) {
+                    $newQty = intval($newQty);
+                    if ($newQty <= 0) {
+                        unset($_SESSION['ec_cart'][$cartKey]);
+                    } else {
+                        $_SESSION['ec_cart'][$cartKey]['qty'] = $newQty;
+                    }
                 }
                 header('Location: index.php?p=cart');
                 exit;
-            } else {
-                $error = 'The requested product could not be found.';
-            }
-        } catch (Exception $e) {
-            logEcError("Failed to add item to cart: " . $e->getMessage(), ['item_id' => $_POST['item_id'] ?? 0]);
-            $error = 'An unexpected error occurred while adding item to cart.';
-        }
-    }
-
-    // 5. UPDATE CART
-    if ($action === 'update_cart') {
-        try {
-            foreach ($_POST['qty'] as $cartKey => $newQty) {
-                $newQty = intval($newQty);
-                if ($newQty <= 0) {
-                    unset($_SESSION['ec_cart'][$cartKey]);
-                } else {
-                    $_SESSION['ec_cart'][$cartKey]['qty'] = $newQty;
-                }
-            }
-            header('Location: index.php?p=cart');
-            exit;
-        } catch (Exception $e) {
-            logEcError("Failed to update cart: " . $e->getMessage());
-            $error = 'An error occurred while updating cart.';
-        }
-    }
-
-    // 6. CHECKOUT ORDER SUBMIT
-    if ($action === 'submit_order') {
-        if (empty($_SESSION['ec_cart'])) {
-            $error = 'Your cart is empty.';
-        } else {
-            try {
-                $db->beginTransaction();
-
-                // Compute cart sums
-                $subtotal = 0;
-                foreach($_SESSION['ec_cart'] as $item) {
-                    $subtotal += $item['price'] * $item['qty'];
-                }
-                
-                $grandTotal = $subtotal;
-                $orderNo = 'ECO-' . time() . '-' . rand(1000, 9999);
-
-                $orderDate = date('Y-m-d');
-                $dueDate = date('Y-m-d', strtotime('+7 days'));
-
-                // Define customer profiles
-                $customerId = 0;
-                $customerName = '';
-                $customerPhone = '';
-
-                if ($userRole === 'wholesaler') {
-                    $customerId = $_SESSION['ec_customer_id'];
-                    $customerName = $_SESSION['ec_name'];
-                    // Fetch phone
-                    $cStmt = $db->prepare("SELECT phone FROM customers WHERE id = :id LIMIT 1");
-                    $cStmt->execute([':id' => $customerId]);
-                    $cRow = $cStmt->fetch();
-                    $customerPhone = $cRow->phone ?? '';
-                } else {
-                    // Create generic Walk-in customer or fetch/create 'E-Commerce Retail' profile in ERP
-                    $cStmt = $db->query("SELECT id FROM customers WHERE name = 'E-Commerce Retail Customer' LIMIT 1");
-                    $cRow = $cStmt->fetch();
-                    if ($cRow) {
-                        $customerId = $cRow->id;
-                    } else {
-                        // Create customer profile for retail channel
-                        $ins = $db->prepare("INSERT INTO customers (name, email, phone, address, territory) VALUES ('E-Commerce Retail Customer', 'ecommerce@retail.com', '0000000000', 'Online Storefront', 'E-Commerce')");
-                        $ins->execute();
-                        $customerId = $db->lastInsertId();
-                    }
-                    $customerName = $_POST['billing_name'] ?? 'E-Commerce Customer';
-                    $customerPhone = $_POST['billing_phone'] ?? '';
-                }
-
-                // Insert into ERP sales_orders
-                $oStmt = $db->prepare("INSERT INTO sales_orders (order_number, customer_id, customer_name, customer_phone, billing_type, subtotal, discount, grand_total, order_date, due_date, status, notes) 
-                                      VALUES (:order_num, :cid, :cname, :cphone, :btype, :sub, 0.00, :grand, :odate, :ddate, 'Pending', :notes)");
-                $oStmt->execute([
-                    ':order_num' => $orderNo,
-                    ':cid' => $customerId,
-                    ':cname' => $customerName,
-                    ':cphone' => $customerPhone,
-                    ':btype' => ($userRole === 'wholesaler' ? 'wholesale' : 'retail'),
-                    ':sub' => $subtotal,
-                    ':grand' => $grandTotal,
-                    ':odate' => $orderDate,
-                    ':ddate' => $dueDate,
-                    ':notes' => 'Order placed online via E-Commerce portal. Shipping to: ' . ($_POST['shipping_address'] ?? 'Not specified')
-                ]);
-
-                $orderId = $db->lastInsertId();
-
-                // Insert order items
-                $itemStmt = $db->prepare("INSERT INTO sales_order_items (sales_order_id, item_id, sku, name, billing_price, qty, total) 
-                                          VALUES (:oid, :item_id, :sku, :name, :price, :qty, :total)");
-
-                foreach ($_SESSION['ec_cart'] as $cartItem) {
-                    $totalPrice = $cartItem['price'] * $cartItem['qty'];
-                    $itemStmt->execute([
-                        ':oid' => $orderId,
-                        ':item_id' => $cartItem['item_id'],
-                        ':sku' => $cartItem['sku'],
-                        ':name' => $cartItem['name'] . (!empty($cartItem['attribute']) ? ' (' . $cartItem['attribute'] . ')' : ''),
-                        ':price' => $cartItem['price'],
-                        ':qty' => $cartItem['qty'],
-                        ':total' => $totalPrice
-                    ]);
-                }
-
-                $db->commit();
-                $_SESSION['ec_cart'] = []; // Clear Cart
-                $message = "Order placed successfully! Your Order Reference is: <strong>{$orderNo}</strong>. Thank you for shopping with Curtiss.";
-                $page = 'order_success';
             } catch (Exception $e) {
-                $db->rollBack();
-                logEcError("Order placement failed: " . $e->getMessage(), ['cart' => $_SESSION['ec_cart'] ?? []]);
-                $error = 'Failed to submit order: ' . $e->getMessage();
+                logEcError("Failed to update cart: " . $e->getMessage());
+                $error = 'An error occurred while updating cart.';
+            }
+        }
+
+        // 6. CHECKOUT ORDER SUBMIT
+        if ($action === 'submit_order') {
+            if (empty($_SESSION['ec_cart'])) {
+                $error = 'Your cart is empty.';
+            } else {
+                try {
+                    $db->beginTransaction();
+
+                    // Compute cart sums
+                    $subtotal = 0;
+                    foreach($_SESSION['ec_cart'] as $item) {
+                        $subtotal += $item['price'] * $item['qty'];
+                    }
+                    
+                    $grandTotal = $subtotal;
+                    $orderNo = 'ECO-' . time() . '-' . rand(1000, 9999);
+
+                    $orderDate = date('Y-m-d');
+                    $dueDate = date('Y-m-d', strtotime('+7 days'));
+
+                    // Define customer profiles
+                    $customerId = 0;
+                    $customerName = '';
+                    $customerPhone = '';
+
+                    if ($userRole === 'wholesaler') {
+                        $customerId = $_SESSION['ec_customer_id'];
+                        $customerName = $_SESSION['ec_name'];
+                        // Fetch phone
+                        $cStmt = $db->prepare("SELECT phone FROM customers WHERE id = :id LIMIT 1");
+                        $cStmt->execute([':id' => $customerId]);
+                        $cRow = $cStmt->fetch();
+                        $customerPhone = $cRow->phone ?? '';
+                    } else {
+                        // Create generic Walk-in customer or fetch/create 'E-Commerce Retail' profile in ERP
+                        $cStmt = $db->query("SELECT id FROM customers WHERE name = 'E-Commerce Retail Customer' LIMIT 1");
+                        $cRow = $cStmt->fetch();
+                        if ($cRow) {
+                            $customerId = $cRow->id;
+                        } else {
+                            // Create customer profile for retail channel
+                            $ins = $db->prepare("INSERT INTO customers (name, email, phone, address, territory) VALUES ('E-Commerce Retail Customer', 'ecommerce@retail.com', '0000000000', 'Online Storefront', 'E-Commerce')");
+                            $ins->execute();
+                            $customerId = $db->lastInsertId();
+                        }
+                        $customerName = $_POST['billing_name'] ?? 'E-Commerce Customer';
+                        $customerPhone = $_POST['billing_phone'] ?? '';
+                    }
+
+                    // Insert into ERP sales_orders
+                    $oStmt = $db->prepare("INSERT INTO sales_orders (order_number, customer_id, customer_name, customer_phone, billing_type, subtotal, discount, grand_total, order_date, due_date, status, notes) 
+                                          VALUES (:order_num, :cid, :cname, :cphone, :btype, :sub, 0.00, :grand, :odate, :ddate, 'Pending', :notes)");
+                    $oStmt->execute([
+                        ':order_num' => $orderNo,
+                        ':cid' => $customerId,
+                        ':cname' => $customerName,
+                        ':cphone' => $customerPhone,
+                        ':btype' => ($userRole === 'wholesaler' ? 'wholesale' : 'retail'),
+                        ':sub' => $subtotal,
+                        ':grand' => $grandTotal,
+                        ':odate' => $orderDate,
+                        ':ddate' => $dueDate,
+                        ':notes' => 'Order placed online via E-Commerce portal. Shipping to: ' . ($_POST['shipping_address'] ?? 'Not specified')
+                    ]);
+
+                    $orderId = $db->lastInsertId();
+
+                    // Insert order items
+                    $itemStmt = $db->prepare("INSERT INTO sales_order_items (sales_order_id, item_id, sku, name, billing_price, qty, total) 
+                                              VALUES (:oid, :item_id, :sku, :name, :price, :qty, :total)");
+
+                    foreach ($_SESSION['ec_cart'] as $cartItem) {
+                        $totalPrice = $cartItem['price'] * $cartItem['qty'];
+                        $itemStmt->execute([
+                            ':oid' => $orderId,
+                            ':item_id' => $cartItem['item_id'],
+                            ':sku' => $cartItem['sku'],
+                            ':name' => $cartItem['name'] . (!empty($cartItem['attribute']) ? ' (' . $cartItem['attribute'] . ')' : ''),
+                            ':price' => $cartItem['price'],
+                            ':qty' => $cartItem['qty'],
+                            ':total' => $totalPrice
+                        ]);
+                    }
+
+                    $db->commit();
+                    $_SESSION['ec_cart'] = []; // Clear Cart
+                    $message = "Order placed successfully! Your Order Reference is: <strong>{$orderNo}</strong>. Thank you for shopping with Curtiss.";
+                    $page = 'order_success';
+                } catch (Exception $e) {
+                    $db->rollBack();
+                    logEcError("Order placement failed: " . $e->getMessage(), ['cart' => $_SESSION['ec_cart'] ?? []]);
+                    $error = 'Failed to submit order: ' . $e->getMessage();
+                }
             }
         }
     }
@@ -2160,6 +2143,7 @@ try {
                     </div>
 
                     <form action="index.php?p=product&id=<?= $product->id ?>" method="POST" class="detail-form">
+                        <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                         <input type="hidden" name="action" value="add_to_cart">
                         <input type="hidden" name="item_id" value="<?= $product->id ?>">
                         
@@ -2320,6 +2304,7 @@ try {
             <div class="auth-container">
                 <h2>Welcome Back</h2>
                 <form action="index.php?p=login" method="POST">
+                    <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                     <input type="hidden" name="action" value="login">
                     
                     <div class="form-group">
@@ -2349,6 +2334,7 @@ try {
             <div class="auth-container" style="max-width: 600px;">
                 <h2>Become a Member</h2>
                 <form action="index.php?p=register-retail" method="POST">
+                    <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                     <input type="hidden" name="action" value="register_retail">
 
                     <div class="form-group">
@@ -2408,6 +2394,7 @@ try {
                 </p>
                 
                 <form action="index.php?p=wholesaler-request" method="POST">
+                    <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                     <input type="hidden" name="action" value="submit_wholesaler_request">
 
                     <div class="form-group">
@@ -2501,6 +2488,7 @@ try {
                 </div>
             <?php else: ?>
                 <form action="index.php?p=cart" method="POST">
+                    <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                     <input type="hidden" name="action" value="update_cart">
                     
                     <div class="cart-table-wrap">
@@ -2580,6 +2568,7 @@ try {
                     <h3>Delivery Details</h3>
                     
                     <form action="index.php?p=checkout" method="POST" id="checkoutForm">
+                        <input type="hidden" name="_csrf" value="<?= csrf_token() ?>">
                         <input type="hidden" name="action" value="submit_order">
 
                         <?php if ($userRole === 'wholesaler'): ?>
@@ -2694,8 +2683,16 @@ try {
 </body>
 </html>
 <?php
-// Handle logout
+// Handle logout cleanly
 if (isset($_GET['logout'])) {
+    $_SESSION = [];
+    if (ini_get("session.use_cookies")) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', time() - 42000,
+            $params["path"], $params["domain"],
+            $params["secure"], $params["httponly"]
+        );
+    }
     session_destroy();
     header('Location: index.php');
     exit;
