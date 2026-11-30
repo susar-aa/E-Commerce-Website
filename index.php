@@ -108,7 +108,28 @@ $isLoggedIn = isset($_SESSION['ec_user_id']);
 $userRole = $_SESSION['ec_role'] ?? 'guest'; // 'retail', 'wholesaler'
 $userName = $_SESSION['ec_name'] ?? '';
 
-// --- HELPER FUNCTIONS: Pricing Utilities ---
+// Flash Notification Helpers
+function setFlashError($msg) {
+    $_SESSION['ec_flash_error'] = $msg;
+}
+
+function setFlashSuccess($msg) {
+    $_SESSION['ec_flash_message'] = $msg;
+}
+
+$message = '';
+$error = '';
+
+if (!empty($_SESSION['ec_flash_error'])) {
+    $error = $_SESSION['ec_flash_error'];
+    unset($_SESSION['ec_flash_error']);
+}
+if (!empty($_SESSION['ec_flash_message'])) {
+    $message = $_SESSION['ec_flash_message'];
+    unset($_SESSION['ec_flash_message']);
+}
+
+// --- HELPER FUNCTIONS: Pricing & Wholesale Rules Engine ---
 function getItemRetailPrice($item) {
     if (is_array($item)) {
         return (float)($item['price'] ?? $item['selling_price'] ?? 0);
@@ -123,14 +144,169 @@ function getItemWholesalePrice($item) {
     return (float)($item->wholesale_price ?? 0);
 }
 
-function getItemPrice($item, $role = 'guest') {
-    $retailPrice = getItemRetailPrice($item);
-    $wholesalePrice = getItemWholesalePrice($item);
-
-    if ($role === 'wholesaler' && $wholesalePrice > 0) {
-        return $wholesalePrice;
+function getItemMoq($item, $role = 'guest') {
+    if ($role !== 'wholesaler') {
+        return 1;
     }
-    return $retailPrice;
+    $moq = is_array($item) ? ($item['wholesale_moq'] ?? 1) : ($item->wholesale_moq ?? 1);
+    return max(1, (int)$moq);
+}
+
+function getItemPackQuantity($item, $role = 'guest') {
+    if ($role !== 'wholesaler') {
+        return 1;
+    }
+    $pack = is_array($item) ? ($item['pack_quantity'] ?? 1) : ($item->pack_quantity ?? 1);
+    return max(1, (int)$pack);
+}
+
+function getWholesaleQuantityConstraints($item) {
+    $moq = getItemMoq($item, 'wholesaler');
+    $pack = getItemPackQuantity($item, 'wholesaler');
+    
+    // Minimum starting quantity must satisfy both MOQ and pack size
+    if ($pack > 1) {
+        $minValidQty = (int)(ceil($moq / $pack) * $pack);
+        $step = $pack;
+    } else {
+        $minValidQty = $moq;
+        $step = 1;
+    }
+    
+    return [
+        'moq' => $moq,
+        'pack_quantity' => $pack,
+        'min_qty' => max(1, $minValidQty),
+        'step' => max(1, $step)
+    ];
+}
+
+function getItemPricingTiers($db, $itemId) {
+    static $tiersCache = [];
+    static $tableMissing = false;
+    
+    if ($tableMissing || empty($itemId) || !$db) {
+        return [];
+    }
+    if (isset($tiersCache[$itemId])) {
+        return $tiersCache[$itemId];
+    }
+    
+    try {
+        $stmt = $db->prepare("SELECT * FROM item_pricing_tiers WHERE item_id = :item_id ORDER BY min_qty ASC");
+        $stmt->execute([':item_id' => $itemId]);
+        $tiers = $stmt->fetchAll();
+        $tiersCache[$itemId] = $tiers ?: [];
+        return $tiersCache[$itemId];
+    } catch (PDOException $e) {
+        // Table does not exist or column error - gracefully fallback without error
+        $tableMissing = true;
+        $tiersCache[$itemId] = [];
+        return [];
+    }
+}
+
+function resolveItemPricingAndRules($db, $item, $qty = 1, $role = 'guest', $variationPrice = null, $variationWholesalePrice = null, $tiers = null) {
+    $qty = max(1, (int)$qty);
+    $retailPrice = ($variationPrice !== null && $variationPrice > 0) ? (float)$variationPrice : getItemRetailPrice($item);
+    $baseWholesale = ($variationWholesalePrice !== null && $variationWholesalePrice > 0) ? (float)$variationWholesalePrice : getItemWholesalePrice($item);
+    if ($baseWholesale <= 0) {
+        $baseWholesale = $retailPrice;
+    }
+    
+    $itemId = is_array($item) ? ($item['id'] ?? 0) : ($item->id ?? 0);
+    $itemName = is_array($item) ? ($item['name'] ?? 'Item') : ($item->name ?? 'Item');
+    
+    if ($role === 'wholesaler') {
+        $constraints = getWholesaleQuantityConstraints($item);
+        $moq = $constraints['moq'];
+        $pack = $constraints['pack_quantity'];
+        $minQty = $constraints['min_qty'];
+        $step = $constraints['step'];
+        
+        $isValidQty = true;
+        $qtyError = '';
+        
+        if ($qty < $minQty) {
+            $isValidQty = false;
+            $qtyError = "Minimum order quantity for '{$itemName}' is {$minQty} units" . ($pack > 1 ? " (in pack multiples of {$pack})" : "") . ".";
+        } elseif ($pack > 1 && ($qty % $pack) !== 0) {
+            $isValidQty = false;
+            $nextMultiple = (int)(ceil($qty / $pack) * $pack);
+            $qtyError = "'{$itemName}' must be ordered in box/pack multiples of {$pack} units (e.g. {$minQty}, " . ($minQty + $pack) . ", or {$nextMultiple}).";
+        }
+        
+        // Resolve volume tier pricing
+        if ($tiers === null && $db) {
+            $tiers = getItemPricingTiers($db, $itemId);
+        }
+        
+        $tierApplied = null;
+        $effectiveUnitPrice = $baseWholesale;
+        
+        if (!empty($tiers)) {
+            // Find highest matching min_qty where qty >= min_qty and (max_qty is null or qty <= max_qty)
+            $bestMatch = null;
+            foreach ($tiers as $tier) {
+                $tMin = (int)(is_array($tier) ? $tier['min_qty'] : $tier->min_qty);
+                $tMax = is_array($tier) ? ($tier['max_qty'] ?? null) : ($tier->max_qty ?? null);
+                $tPrice = (float)(is_array($tier) ? $tier['tier_price'] : $tier->tier_price);
+                
+                if ($qty >= $tMin && ($tMax === null || $tMax === '' || $tMax <= 0 || $qty <= (int)$tMax)) {
+                    if ($bestMatch === null || $tMin > $bestMatch['min_qty']) {
+                        $bestMatch = [
+                            'min_qty' => $tMin,
+                            'max_qty' => $tMax,
+                            'tier_price' => $tPrice,
+                            'tier_obj' => $tier
+                        ];
+                    }
+                }
+            }
+            if ($bestMatch !== null) {
+                $effectiveUnitPrice = $bestMatch['tier_price'];
+                $tierApplied = $bestMatch['tier_obj'];
+            }
+        }
+        
+        return [
+            'role' => $role,
+            'qty' => $qty,
+            'retail_price' => $retailPrice,
+            'base_wholesale_price' => $baseWholesale,
+            'unit_price' => $effectiveUnitPrice,
+            'tier_applied' => $tierApplied,
+            'moq' => $moq,
+            'pack_quantity' => $pack,
+            'min_qty' => $minQty,
+            'step' => $step,
+            'is_valid_qty' => $isValidQty,
+            'qty_error' => $qtyError,
+            'line_total' => $effectiveUnitPrice * $qty
+        ];
+    } else {
+        // Retail / Guest Buyer
+        return [
+            'role' => $role,
+            'qty' => $qty,
+            'retail_price' => $retailPrice,
+            'base_wholesale_price' => $baseWholesale,
+            'unit_price' => $retailPrice,
+            'tier_applied' => null,
+            'moq' => 1,
+            'pack_quantity' => 1,
+            'min_qty' => 1,
+            'step' => 1,
+            'is_valid_qty' => ($qty >= 1),
+            'qty_error' => ($qty < 1) ? "Quantity must be at least 1." : '',
+            'line_total' => $retailPrice * $qty
+        ];
+    }
+}
+
+function getItemPrice($item, $role = 'guest') {
+    $rules = resolveItemPricingAndRules(null, $item, 1, $role);
+    return $rules['unit_price'];
 }
 
 
@@ -280,8 +456,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 // Variation options
                 $sku = trim($_POST['variation_sku'] ?? '');
-                $varPrice = $_POST['variation_price'] ?? null;
-                $varWholesalePrice = $_POST['variation_wholesale_price'] ?? null;
+                $varPrice = isset($_POST['variation_price']) && $_POST['variation_price'] !== '' ? (float)$_POST['variation_price'] : null;
+                $varWholesalePrice = isset($_POST['variation_wholesale_price']) && $_POST['variation_wholesale_price'] !== '' ? (float)$_POST['variation_wholesale_price'] : null;
                 $varAttr = trim($_POST['variation_attribute'] ?? '');
 
                 $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
@@ -291,63 +467,121 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($item) {
                     $retailPrice = getItemRetailPrice($item);
                     $wholesalePrice = getItemWholesalePrice($item);
-                    $price = getItemPrice($item, $userRole);
                     
-                    // If variation was selected, override price and SKU
                     if (!empty($sku)) {
-                        $vPrice = floatval($varPrice > 0 ? $varPrice : $retailPrice);
-                        $vWholesale = floatval($varWholesalePrice > 0 ? $varWholesalePrice : $wholesalePrice);
-                        $price = ($userRole === 'wholesaler' && $vWholesale > 0) ? $vWholesale : $vPrice;
+                        $vPrice = ($varPrice !== null && $varPrice > 0) ? $varPrice : $retailPrice;
+                        $vWholesale = ($varWholesalePrice !== null && $varWholesalePrice > 0) ? $varWholesalePrice : $wholesalePrice;
                         $retailPrice = $vPrice;
                         $wholesalePrice = $vWholesale;
                     } else {
                         $sku = $item->item_code ?? ('SKU-' . $item->id);
+                        $vPrice = null;
+                        $vWholesale = null;
                     }
 
                     $cartKey = $itemId . '_' . md5($sku . '_' . $varAttr);
+                    $existingQty = isset($_SESSION['ec_cart'][$cartKey]) ? (int)$_SESSION['ec_cart'][$cartKey]['qty'] : 0;
+                    $targetQty = $existingQty + $qty;
 
-                    if (isset($_SESSION['ec_cart'][$cartKey])) {
-                        $_SESSION['ec_cart'][$cartKey]['qty'] += $qty;
-                    } else {
-                        $_SESSION['ec_cart'][$cartKey] = [
-                            'item_id' => $item->id,
-                            'name' => $item->name,
-                            'sku' => $sku,
-                            'attribute' => $varAttr,
-                            'price' => $price,
-                            'retail_price' => $retailPrice,
-                            'wholesale_price' => $wholesalePrice,
-                            'qty' => $qty,
-                            'image_path' => $item->image_path
-                        ];
+                    // Validate pricing and wholesale constraints
+                    $ruleResult = resolveItemPricingAndRules($db, $item, $targetQty, $userRole, $vPrice, $vWholesale);
+                    if (!$ruleResult['is_valid_qty']) {
+                        setFlashError($ruleResult['qty_error']);
+                        header('Location: index.php?p=product&id=' . $itemId);
+                        exit;
                     }
+
+                    $_SESSION['ec_cart'][$cartKey] = [
+                        'item_id' => $item->id,
+                        'name' => $item->name,
+                        'sku' => $sku,
+                        'attribute' => $varAttr,
+                        'price' => $ruleResult['unit_price'],
+                        'base_price' => ($userRole === 'wholesaler' && $ruleResult['base_wholesale_price'] > 0) ? $ruleResult['base_wholesale_price'] : $retailPrice,
+                        'retail_price' => $retailPrice,
+                        'wholesale_price' => $wholesalePrice,
+                        'tier_applied' => $ruleResult['tier_applied'] ? (array)$ruleResult['tier_applied'] : null,
+                        'moq' => $ruleResult['moq'],
+                        'pack_quantity' => $ruleResult['pack_quantity'],
+                        'qty' => $targetQty,
+                        'image_path' => $item->image_path
+                    ];
+
+                    setFlashSuccess("Added '{$item->name}' ({$targetQty} units) to your shopping bag.");
                     header('Location: index.php?p=cart');
                     exit;
                 } else {
-                    $error = 'The requested product could not be found.';
+                    setFlashError('The requested product could not be found.');
+                    header('Location: index.php?p=shop');
+                    exit;
                 }
             } catch (Exception $e) {
                 logEcError("Failed to add item to cart: " . $e->getMessage(), ['item_id' => $_POST['item_id'] ?? 0]);
-                $error = 'An unexpected error occurred while adding item to cart.';
+                setFlashError('An unexpected error occurred while adding item to bag.');
+                header('Location: index.php?p=shop');
+                exit;
             }
         }
 
         // 5. UPDATE CART
         if ($action === 'update_cart') {
             try {
-                foreach ($_POST['qty'] as $cartKey => $newQty) {
-                    $newQty = intval($newQty);
-                    if ($newQty <= 0) {
-                        unset($_SESSION['ec_cart'][$cartKey]);
-                    } else {
+                $validationErrors = [];
+                $updatedCount = 0;
+
+                if (isset($_POST['qty']) && is_array($_POST['qty'])) {
+                    foreach ($_POST['qty'] as $cartKey => $newQty) {
+                        $newQty = intval($newQty);
+                        if (!isset($_SESSION['ec_cart'][$cartKey])) {
+                            continue;
+                        }
+                        if ($newQty <= 0) {
+                            unset($_SESSION['ec_cart'][$cartKey]);
+                            $updatedCount++;
+                            continue;
+                        }
+
+                        $cartItem = $_SESSION['ec_cart'][$cartKey];
+                        $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                        $stmt->execute([':id' => $cartItem['item_id']]);
+                        $item = $stmt->fetch();
+
+                        if (!$item) {
+                            unset($_SESSION['ec_cart'][$cartKey]);
+                            continue;
+                        }
+
+                        $vPrice = isset($cartItem['retail_price']) ? (float)$cartItem['retail_price'] : null;
+                        $vWholesale = isset($cartItem['wholesale_price']) ? (float)$cartItem['wholesale_price'] : null;
+
+                        $ruleResult = resolveItemPricingAndRules($db, $item, $newQty, $userRole, $vPrice, $vWholesale);
+                        if (!$ruleResult['is_valid_qty']) {
+                            $validationErrors[] = $ruleResult['qty_error'];
+                            continue;
+                        }
+
                         $_SESSION['ec_cart'][$cartKey]['qty'] = $newQty;
+                        $_SESSION['ec_cart'][$cartKey]['price'] = $ruleResult['unit_price'];
+                        $_SESSION['ec_cart'][$cartKey]['tier_applied'] = $ruleResult['tier_applied'] ? (array)$ruleResult['tier_applied'] : null;
+                        $_SESSION['ec_cart'][$cartKey]['moq'] = $ruleResult['moq'];
+                        $_SESSION['ec_cart'][$cartKey]['pack_quantity'] = $ruleResult['pack_quantity'];
+                        $updatedCount++;
                     }
                 }
+
+                if (!empty($validationErrors)) {
+                    setFlashError(implode('<br>', $validationErrors));
+                } elseif ($updatedCount > 0) {
+                    setFlashSuccess('Shopping bag updated successfully.');
+                }
+
                 header('Location: index.php?p=cart');
                 exit;
             } catch (Exception $e) {
                 logEcError("Failed to update cart: " . $e->getMessage());
-                $error = 'An error occurred while updating cart.';
+                setFlashError('An error occurred while updating shopping bag.');
+                header('Location: index.php?p=cart');
+                exit;
             }
         }
 
@@ -359,15 +593,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 try {
                     $db->beginTransaction();
 
-                    // Compute cart sums
-                    $subtotal = 0;
-                    foreach($_SESSION['ec_cart'] as $item) {
-                        $subtotal += $item['price'] * $item['qty'];
-                    }
-                    
-                    $grandTotal = $subtotal;
                     $orderNo = 'ECO-' . time() . '-' . rand(1000, 9999);
-
                     $orderDate = date('Y-m-d');
                     $dueDate = date('Y-m-d', strtotime('+7 days'));
 
@@ -400,17 +626,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $customerPhone = $_POST['billing_phone'] ?? '';
                     }
 
-                    // Insert into ERP sales_orders
+                    // Initial insert of sales_orders header
                     $oStmt = $db->prepare("INSERT INTO sales_orders (order_number, customer_id, customer_name, customer_phone, billing_type, subtotal, discount, grand_total, order_date, due_date, status, notes) 
-                                          VALUES (:order_num, :cid, :cname, :cphone, :btype, :sub, 0.00, :grand, :odate, :ddate, 'Pending', :notes)");
+                                          VALUES (:order_num, :cid, :cname, :cphone, :btype, 0.00, 0.00, 0.00, :odate, :ddate, 'Pending', :notes)");
                     $oStmt->execute([
                         ':order_num' => $orderNo,
                         ':cid' => $customerId,
                         ':cname' => $customerName,
                         ':cphone' => $customerPhone,
                         ':btype' => ($userRole === 'wholesaler' ? 'wholesale' : 'retail'),
-                        ':sub' => $subtotal,
-                        ':grand' => $grandTotal,
                         ':odate' => $orderDate,
                         ':ddate' => $dueDate,
                         ':notes' => 'Order placed online via E-Commerce portal. Shipping to: ' . ($_POST['shipping_address'] ?? 'Not specified')
@@ -418,22 +642,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $orderId = $db->lastInsertId();
 
-                    // Insert order items
+                    // Insert verified order items
                     $itemStmt = $db->prepare("INSERT INTO sales_order_items (sales_order_id, item_id, sku, name, billing_price, qty, total) 
                                               VALUES (:oid, :item_id, :sku, :name, :price, :qty, :total)");
 
+                    $verifiedSubtotal = 0;
                     foreach ($_SESSION['ec_cart'] as $cartItem) {
-                        $totalPrice = $cartItem['price'] * $cartItem['qty'];
+                        $stmt = $db->prepare("SELECT * FROM items WHERE id = :id LIMIT 1");
+                        $stmt->execute([':id' => $cartItem['item_id']]);
+                        $item = $stmt->fetch();
+                        if (!$item) {
+                            throw new Exception("Product '{$cartItem['name']}' is no longer available.");
+                        }
+
+                        $vPrice = isset($cartItem['retail_price']) ? (float)$cartItem['retail_price'] : null;
+                        $vWholesale = isset($cartItem['wholesale_price']) ? (float)$cartItem['wholesale_price'] : null;
+
+                        $ruleResult = resolveItemPricingAndRules($db, $item, (int)$cartItem['qty'], $userRole, $vPrice, $vWholesale);
+                        if (!$ruleResult['is_valid_qty']) {
+                            throw new Exception($ruleResult['qty_error']);
+                        }
+
+                        $verifiedUnitPrice = $ruleResult['unit_price'];
+                        $verifiedLineTotal = $verifiedUnitPrice * (int)$cartItem['qty'];
+                        $verifiedSubtotal += $verifiedLineTotal;
+
                         $itemStmt->execute([
                             ':oid' => $orderId,
                             ':item_id' => $cartItem['item_id'],
                             ':sku' => $cartItem['sku'],
                             ':name' => $cartItem['name'] . (!empty($cartItem['attribute']) ? ' (' . $cartItem['attribute'] . ')' : ''),
-                            ':price' => $cartItem['price'],
+                            ':price' => $verifiedUnitPrice,
                             ':qty' => $cartItem['qty'],
-                            ':total' => $totalPrice
+                            ':total' => $verifiedLineTotal
                         ]);
                     }
+
+                    // Update sales_orders with verified subtotal and grand total
+                    $updStmt = $db->prepare("UPDATE sales_orders SET subtotal = :sub, grand_total = :grand WHERE id = :id");
+                    $updStmt->execute([
+                        ':sub' => $verifiedSubtotal,
+                        ':grand' => $verifiedSubtotal,
+                        ':id' => $orderId
+                    ]);
 
                     $db->commit();
                     $_SESSION['ec_cart'] = []; // Clear Cart
@@ -1855,6 +2106,8 @@ try {
                                 $wholesalePrice = getItemWholesalePrice($prod);
                                 $activePrice = getItemPrice($prod, $userRole);
                                 $qtyOnStock = intval($prod->quantity_on_hand ?? $prod->qty ?? 0);
+                                $prodMoq = getItemMoq($prod, $userRole);
+                                $prodPack = getItemPackQuantity($prod, $userRole);
                             ?>
                                 <a href="index.php?p=product&id=<?= $prod->id ?>" class="product-card">
                                     <div class="product-img-wrapper">
@@ -1878,6 +2131,12 @@ try {
                                         <?php endif; ?>
                                         <?php if ($hasVariations): ?>
                                             <span class="badge-variation"><i class="ph ph-sliders"></i> Options</span>
+                                        <?php endif; ?>
+                                        <?php if ($userRole === 'wholesaler' && $prodMoq > 1): ?>
+                                            <span class="badge-variation" style="background: rgba(0,102,204,0.08); color: var(--brand-primary);"><i class="ph ph-shield-check"></i> MOQ <?= $prodMoq ?></span>
+                                        <?php endif; ?>
+                                        <?php if ($userRole === 'wholesaler' && $prodPack > 1): ?>
+                                            <span class="badge-variation" style="background: rgba(46,125,50,0.08); color: #2e7d32;"><i class="ph ph-package"></i> Pack of <?= $prodPack ?></span>
                                         <?php endif; ?>
                                     </div>
 
@@ -2072,6 +2331,20 @@ try {
                 }
 
                 $activePrice = ($userRole === 'wholesaler' && $initialWholesale > 0) ? $initialWholesale : $initialRetail;
+
+                // Stage 2: Wholesale Engine Resolution
+                $pricingTiers = getItemPricingTiers($db, $product->id);
+                $wholesaleConstraints = getWholesaleQuantityConstraints($product);
+                $moq = $wholesaleConstraints['moq'];
+                $packQty = $wholesaleConstraints['pack_quantity'];
+                $minQty = ($userRole === 'wholesaler') ? $wholesaleConstraints['min_qty'] : 1;
+                $stepQty = ($userRole === 'wholesaler') ? $wholesaleConstraints['step'] : 1;
+
+                // If wholesaler, resolve effective price for minQty
+                if ($userRole === 'wholesaler') {
+                    $initialRuleResult = resolveItemPricingAndRules($db, $product, $minQty, 'wholesaler', $initialRetail, $initialWholesale, $pricingTiers);
+                    $activePrice = $initialRuleResult['unit_price'];
+                }
         ?>
             <div class="detail-layout">
                 <!-- Gallery Left -->
@@ -2122,9 +2395,13 @@ try {
                             </div>
                         </div>
 
-                        <div style="font-size: 13px; color: var(--text-muted); margin-top: 8px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center;">
+                        <div style="font-size: 13px; color: var(--text-muted); margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
                             <?php if($userRole === 'wholesaler'): ?>
                                 <span class="badge-b2b"><i class="ph ph-check-circle"></i> Corporate Partner Price</span>
+                                <span class="badge-b2b" style="background: rgba(0,102,204,0.08); color: var(--brand-primary);"><i class="ph ph-shield-check"></i> MOQ: <?= $moq ?> units</span>
+                                <?php if ($packQty > 1): ?>
+                                    <span class="badge-b2b" style="background: rgba(46,125,50,0.08); color: #2e7d32;"><i class="ph ph-package"></i> Pack: <?= $packQty ?> units/box</span>
+                                <?php endif; ?>
                             <?php else: ?>
                                 <span>Retail Price</span>
                                 <?php if ($initialWholesale > 0): ?>
@@ -2136,6 +2413,38 @@ try {
                                 <?= $initialStock > 0 ? "In Stock ({$initialStock})" : 'Out of Stock' ?>
                             </span>
                         </div>
+
+                        <?php if (!empty($pricingTiers) && $userRole === 'wholesaler'): ?>
+                            <div style="margin-top: 14px; padding: 12px 14px; background: rgba(0,0,0,0.02); border: 1px solid var(--border-light); border-radius: var(--radius-sm);">
+                                <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; color: var(--text-muted); display: flex; align-items: center; gap: 6px;">
+                                    <i class="ph ph-chart-line-up" style="color: var(--brand-primary);"></i> Volume Tier Pricing (Wholesale)
+                                </div>
+                                <table style="width: 100%; font-size: 12px; border-collapse: collapse;">
+                                    <thead>
+                                        <tr style="color: var(--text-muted); border-bottom: 1px solid var(--border-light); text-align: left;">
+                                            <th style="padding: 4px 0; font-weight: 600;">Order Quantity</th>
+                                            <th style="padding: 4px 0; font-weight: 600; text-align: right;">Unit Price</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($pricingTiers as $tier): ?>
+                                            <tr style="border-bottom: 1px solid rgba(0,0,0,0.03);">
+                                                <td style="padding: 5px 0;">
+                                                    <?= $tier->min_qty ?><?= $tier->max_qty ? ' - ' . $tier->max_qty : '+' ?> units
+                                                </td>
+                                                <td style="padding: 5px 0; text-align: right; font-weight: 600; color: var(--brand-primary);">
+                                                    Rs. <?= number_format($tier->tier_price, 2) ?>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        <?php elseif (!empty($pricingTiers) && $userRole !== 'wholesaler'): ?>
+                            <div style="margin-top: 10px; font-size: 12px; color: var(--text-muted);">
+                                <i class="ph ph-sparkle" style="color: #f59e0b;"></i> Volume tier pricing available for approved Wholesale Accounts.
+                            </div>
+                        <?php endif; ?>
                     </div>
 
                     <div class="detail-desc" style="margin: 24px 0;">
@@ -2178,13 +2487,13 @@ try {
                                         $isActive = ($vIndex === 0);
                                     ?>
                                         <div class="variant-chip <?= $isActive ? 'active' : '' ?>" 
-                                             data-sku="<?= htmlspecialchars($vSku, ENT_QUOTES) ?>"
-                                             data-price="<?= $vRetail ?>"
-                                             data-wholesale-price="<?= $vWholesale ?>"
-                                             data-attribute="<?= htmlspecialchars($vAttr, ENT_QUOTES) ?>"
-                                             data-qty="<?= $vQty ?>"
-                                             data-img-src="<?= htmlspecialchars($vImgSrc, ENT_QUOTES) ?>"
-                                             onclick="selectVariantOption(this)">
+                                              data-sku="<?= htmlspecialchars($vSku, ENT_QUOTES) ?>"
+                                              data-price="<?= $vRetail ?>"
+                                              data-wholesale-price="<?= $vWholesale ?>"
+                                              data-attribute="<?= htmlspecialchars($vAttr, ENT_QUOTES) ?>"
+                                              data-qty="<?= $vQty ?>"
+                                              data-img-src="<?= htmlspecialchars($vImgSrc, ENT_QUOTES) ?>"
+                                              onclick="selectVariantOption(this)">
                                             <?= htmlspecialchars($vAttr) ?>
                                             <span style="font-size: 11px; opacity: 0.8; margin-left: 4px;">
                                                 (<?= $vQty > 0 ? $vQty : 'Out of stock' ?>)
@@ -2196,9 +2505,25 @@ try {
                         <?php endif; ?>
 
                         <div class="qty-row">
-                            <div style="width: 120px;">
-                                <label class="form-label" for="qtyInput">Quantity</label>
-                                <input type="number" name="qty" id="qtyInput" class="form-control" value="1" min="1" max="<?= max(1, $initialStock) ?>" style="text-align: center;">
+                            <div style="width: 150px;">
+                                <label class="form-label" for="qtyInput">
+                                    Quantity <?= ($userRole === 'wholesaler' && $packQty > 1) ? "<small style='font-size:10px; color:var(--text-muted);'>(x{$packQty})</small>" : "" ?>
+                                </label>
+                                <input type="number" 
+                                       name="qty" 
+                                       id="qtyInput" 
+                                       class="form-control" 
+                                       value="<?= $minQty ?>" 
+                                       min="<?= $minQty ?>" 
+                                       step="<?= $stepQty ?>" 
+                                       max="<?= max($minQty, $initialStock) ?>" 
+                                       style="text-align: center;" 
+                                       oninput="onQuantityChanged(this.value)">
+                                <?php if ($userRole === 'wholesaler'): ?>
+                                    <div style="font-size: 10px; color: var(--text-muted); margin-top: 4px; text-align: center;">
+                                        Min: <?= $minQty ?><?= ($packQty > 1) ? " &bull; Step: {$packQty}" : "" ?>
+                                    </div>
+                                <?php endif; ?>
                             </div>
                             <button type="submit" id="addBagBtn" class="btn btn-primary" style="flex-grow: 1; height: 50px;" <?= ($initialStock <= 0) ? 'disabled' : '' ?>>
                                 <?= ($initialStock > 0) ? 'Add to Bag <i class="ph ph-shopping-bag"></i>' : 'Out of Stock <i class="ph ph-x-circle"></i>' ?>
@@ -2210,6 +2535,10 @@ try {
 
             <script>
                 const userRole = "<?= $userRole ?>";
+                const pricingTiers = <?= json_encode($pricingTiers) ?>;
+                const productMoq = <?= (int)$moq ?>;
+                const productPack = <?= (int)$packQty ?>;
+                const minWholesaleQty = <?= (int)$minQty ?>;
 
                 function swapGalleryImage(src) {
                     const mainImg = document.getElementById('mainProductImage');
@@ -2220,6 +2549,36 @@ try {
                             mainImg.style.display = 'block';
                         }
                         if (emptyIcon) emptyIcon.style.display = 'none';
+                    }
+                }
+
+                function onQuantityChanged(qtyVal) {
+                    const qty = parseInt(qtyVal) || 1;
+                    const priceDisplay = document.getElementById('priceDisplay');
+                    const wholesalePrice = parseFloat(document.getElementById('varWholesalePrice').value) || 0;
+                    const retailPrice = parseFloat(document.getElementById('varPrice').value) || 0;
+
+                    if (userRole === 'wholesaler' && wholesalePrice > 0) {
+                        let activePrice = wholesalePrice;
+                        if (pricingTiers && pricingTiers.length > 0) {
+                            let bestTier = null;
+                            for (let i = 0; i < pricingTiers.length; i++) {
+                                const t = pricingTiers[i];
+                                const tMin = parseInt(t.min_qty);
+                                const tMax = t.max_qty ? parseInt(t.max_qty) : null;
+                                if (qty >= tMin && (tMax === null || qty <= tMax)) {
+                                    if (!bestTier || tMin > parseInt(bestTier.min_qty)) {
+                                        bestTier = t;
+                                    }
+                                }
+                            }
+                            if (bestTier) {
+                                activePrice = parseFloat(bestTier.tier_price);
+                            }
+                        }
+                        if (priceDisplay) {
+                            priceDisplay.textContent = 'Rs. ' + activePrice.toFixed(2);
+                        }
                     }
                 }
 
@@ -2286,7 +2645,17 @@ try {
                         }
                     }
 
+                    // Re-calculate tier price for current quantity
+                    if (qtyInput) {
+                        onQuantityChanged(qtyInput.value);
+                    }
+
                     // Dynamic Variation Image Swap Logic
+                    if (imgSrc && imgSrc.trim() !== '') {
+                        swapGalleryImage(imgSrc);
+                    }
+                }
+            </script>
                     if (imgSrc && imgSrc.trim() !== '') {
                         swapGalleryImage(imgSrc);
                     }
@@ -2497,7 +2866,7 @@ try {
                                 <tr>
                                     <th>Item Details</th>
                                     <th>SKU</th>
-                                    <th>Price</th>
+                                    <th>Unit Price</th>
                                     <th>Quantity</th>
                                     <th style="text-align: right;">Total</th>
                                 </tr>
@@ -2508,6 +2877,10 @@ try {
                                 foreach($_SESSION['ec_cart'] as $k => $item): 
                                     $itemSub = $item['price'] * $item['qty'];
                                     $subtotal += $itemSub;
+                                    $itemMoq = (int)($item['moq'] ?? 1);
+                                    $itemPack = (int)($item['pack_quantity'] ?? 1);
+                                    $tierInfo = $item['tier_applied'] ?? null;
+                                    $basePrice = (float)($item['base_price'] ?? $item['price']);
                                 ?>
                                     <tr>
                                         <td data-label="Item Details">
@@ -2515,11 +2888,48 @@ try {
                                             <?php if(!empty($item['attribute'])): ?>
                                                 <div class="cart-item-meta">Specification: <?= htmlspecialchars($item['attribute']) ?></div>
                                             <?php endif; ?>
+
+                                            <?php if ($userRole === 'wholesaler' && ($itemMoq > 1 || $itemPack > 1)): ?>
+                                                <div style="display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap;">
+                                                    <?php if ($itemMoq > 1): ?>
+                                                        <span class="badge-cat" style="font-size: 11px; background: rgba(0,102,204,0.08); color: var(--brand-primary);"><i class="ph ph-shield-check"></i> MOQ: <?= $itemMoq ?></span>
+                                                    <?php endif; ?>
+                                                    <?php if ($itemPack > 1): ?>
+                                                        <span class="badge-cat" style="font-size: 11px; background: rgba(46,125,50,0.08); color: #2e7d32;"><i class="ph ph-package"></i> Pack: <?= $itemPack ?> units</span>
+                                                    <?php endif; ?>
+                                                </div>
+                                            <?php endif; ?>
+
+                                            <?php if (!empty($tierInfo)): ?>
+                                                <div style="font-size: 11px; color: var(--brand-primary); font-weight: 500; margin-top: 6px; display: flex; align-items: center; gap: 4px;">
+                                                    <i class="ph ph-tag"></i> Volume Tier Applied (<?= $tierInfo['min_qty'] ?><?= !empty($tierInfo['max_qty']) ? '-' . $tierInfo['max_qty'] : '+' ?> units)
+                                                </div>
+                                            <?php endif; ?>
                                         </td>
                                         <td data-label="SKU" class="cart-item-meta"><?= htmlspecialchars($item['sku']) ?></td>
-                                        <td data-label="Price">Rs. <?= number_format($item['price'], 2) ?></td>
+                                        <td data-label="Unit Price">
+                                            <div style="font-weight: 500;">Rs. <?= number_format($item['price'], 2) ?></div>
+                                            <?php if ($userRole === 'wholesaler' && $basePrice > $item['price']): ?>
+                                                <div style="font-size: 11px; text-decoration: line-through; color: var(--text-muted);">
+                                                    Rs. <?= number_format($basePrice, 2) ?>
+                                                </div>
+                                            <?php endif; ?>
+                                        </td>
                                         <td data-label="Quantity">
-                                            <input type="number" name="qty[<?= $k ?>]" value="<?= $item['qty'] ?>" min="0" class="form-control cart-qty-input">
+                                            <div style="display: flex; align-items: center; gap: 8px;">
+                                                <input type="number" 
+                                                       name="qty[<?= $k ?>]" 
+                                                       value="<?= $item['qty'] ?>" 
+                                                       min="0" 
+                                                       step="<?= ($userRole === 'wholesaler' && $itemPack > 1) ? $itemPack : 1 ?>" 
+                                                       class="form-control cart-qty-input"
+                                                       style="width: 85px; text-align: center;">
+                                            </div>
+                                            <?php if ($userRole === 'wholesaler'): ?>
+                                                <div style="font-size: 10px; color: var(--text-muted); margin-top: 3px;">
+                                                    Min: <?= $itemMoq ?><?= ($itemPack > 1) ? " &bull; Step: {$itemPack}" : "" ?>
+                                                </div>
+                                            <?php endif; ?>
                                         </td>
                                         <td data-label="Total" style="text-align: right; font-weight: 600;">Rs. <?= number_format($itemSub, 2) ?></td>
                                     </tr>
@@ -2617,6 +3027,9 @@ try {
                                     <?= htmlspecialchars($item['name']) ?>
                                     <?php if(!empty($item['attribute'])): ?>
                                         <div style="font-size: 12px; margin-top: 4px;"><?= htmlspecialchars($item['attribute']) ?></div>
+                                    <?php endif; ?>
+                                    <?php if(!empty($item['tier_applied'])): ?>
+                                        <div style="font-size: 11px; color: var(--brand-primary); margin-top: 2px;"><i class="ph ph-tag"></i> Tier: Rs. <?= number_format($item['price'], 2) ?>/unit</div>
                                     <?php endif; ?>
                                 </div>
                                 <div style="font-weight: 500; white-space: nowrap;">

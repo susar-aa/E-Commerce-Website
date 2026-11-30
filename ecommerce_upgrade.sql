@@ -78,3 +78,25 @@ CREATE TABLE IF NOT EXISTS sales_order_items (
 
 -- 5. Ensure company_settings has ecommerce_store_url
 ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS ecommerce_store_url VARCHAR(255) NULL DEFAULT '';
+
+-- =========================================================================
+-- STAGE 2: B2B WHOLESALE ENGINE SCHEMA UPGRADE
+-- Minimum Order Quantities (MOQ), Pack Multiples & Tiered Volume Pricing
+-- =========================================================================
+
+-- 6. Add MOQ (Minimum Order Quantity) and Pack Multiples to Items table
+ALTER TABLE items ADD COLUMN IF NOT EXISTS wholesale_moq INT NOT NULL DEFAULT 1 AFTER wholesale_price;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS pack_quantity INT NOT NULL DEFAULT 1 AFTER wholesale_moq;
+
+-- 7. Tiered Wholesale Volume Pricing Table
+CREATE TABLE IF NOT EXISTS item_pricing_tiers (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    item_id INT NOT NULL,
+    min_qty INT NOT NULL DEFAULT 1,
+    max_qty INT NULL DEFAULT NULL,
+    tier_price DECIMAL(10,2) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_item_tier_item (item_id),
+    INDEX idx_item_tier_min_qty (item_id, min_qty),
+    FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
