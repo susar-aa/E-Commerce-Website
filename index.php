@@ -30,6 +30,7 @@ if (!function_exists('logEcError')) {
         $contextStr = !empty($context) ? ' | Context: ' . json_encode($context) : '';
         $logEntry = "[{$timestamp}] {$message}{$contextStr}\n";
         @file_put_contents($logFile, $logEntry, FILE_APPEND);
+        @error_log("[E-COMMERCE] {$message}{$contextStr}");
 
         // Safely attempt ERP log write only if open_basedir restriction is not active
         $openBasedir = ini_get('open_basedir');
@@ -78,14 +79,25 @@ try {
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_OBJ
     ]);
 } catch (PDOException $e) {
-    logEcError("Fatal Database Connection Error: " . $e->getMessage());
-    $errorDisplay = (defined('APP_ENV') && APP_ENV === 'development') 
-        ? "<p style='color:#666; font-size:12px;'>Error: " . htmlspecialchars($e->getMessage()) . "</p>" 
-        : "<p style='color:#666; font-size:12px;'>Please check back shortly or contact technical support.</p>";
+    $envExists = file_exists(__DIR__ . '/.env');
+    $diagContext = [
+        'env_file_exists' => $envExists,
+        'db_host' => defined('DB_HOST') ? DB_HOST : 'undefined',
+        'db_user' => defined('DB_USER') ? DB_USER : 'undefined',
+        'db_name' => defined('DB_NAME') ? DB_NAME : 'undefined',
+        'db_pass_set' => (defined('DB_PASS') && DB_PASS !== '')
+    ];
+    logEcError("Fatal Database Connection Error: " . $e->getMessage(), $diagContext);
+    $diagHtml = "<div style='margin:20px auto 0; max-width:650px; text-align:left; background:#f8f9fa; border:1px solid #e5e7eb; border-radius:8px; padding:14px 18px; font-family:monospace; font-size:12px; color:#374151;'>
+        <div><strong>Error:</strong> " . htmlspecialchars($e->getMessage()) . "</div>
+        <div style='margin-top:6px;'><strong>.env Present:</strong> " . ($envExists ? 'Yes' : 'No (using fallback defaults)') . "</div>
+        <div><strong>DB_HOST:</strong> " . htmlspecialchars($diagContext['db_host']) . " | <strong>DB_NAME:</strong> " . htmlspecialchars($diagContext['db_name']) . "</div>
+        <div><strong>DB_USER:</strong> " . htmlspecialchars($diagContext['db_user']) . " | <strong>DB_PASS Set:</strong> " . ($diagContext['db_pass_set'] ? 'Yes' : 'No (empty)') . "</div>
+    </div>";
     die("<div style='padding:40px; font-family:sans-serif; text-align:center;'>
             <h2 style='color:#ff3b30;'>E-Commerce Offline</h2>
             <p>Could not connect to the Falcon ERP Database. Please verify settings.</p>
-            {$errorDisplay}
+            {$diagHtml}
          </div>");
 }
 
